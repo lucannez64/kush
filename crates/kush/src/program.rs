@@ -158,14 +158,6 @@ impl ModuleSource for NoModules {
     }
 }
 
-/// TASKS-SWITCH: a program that checks and uses tasks is checked again with
-/// std.sched loaded, and a native build runs its tasks with
-/// `std.sched.task_loop`. `KUSH_TASK_SCHEDULER=c` keeps the C runtime's
-/// scheduler instead, until TASKS-DELETE removes it.
-pub(crate) fn std_task_scheduler() -> bool {
-    std::env::var_os("KUSH_TASK_SCHEDULER").is_none_or(|value| value != "c")
-}
-
 impl Program {
     /// This program with the std module `path` loaded too, with the std
     /// modules it imports, though no unit imports it.

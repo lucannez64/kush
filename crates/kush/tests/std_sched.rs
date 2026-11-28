@@ -418,10 +418,9 @@ fn main() -> Unit ! {{io, alloc, suspend}} {{
     );
 }
 
-/// Build `source` with `flags` (and `--stats`), with the built-in tasks on
-/// std.sched's `task_loop` when `kush_scheduler`; its output and allocation
-/// count.
-fn built_tasks(source: &str, flags: &[&str], kush_scheduler: bool) -> (String, usize) {
+/// Build `source` with `flags` (and `--stats`); its output, once it checked
+/// that the program freed what it allocated.
+fn built_tasks(source: &str, flags: &[&str]) -> String {
     let scratch = kush::native::Scratch::new(&std::env::temp_dir()).unwrap();
     let root = scratch.path();
     fs::write(root.join("main.kush"), source).unwrap();
@@ -431,12 +430,6 @@ fn built_tasks(source: &str, flags: &[&str], kush_scheduler: bool) -> (String, u
         .args(["build", "main.kush", "-o", "program", "--stats"])
         .args(flags)
         .env_remove("KUSH_BACKEND");
-    // The default since TASKS-SWITCH step 3; `c` keeps the C scheduler.
-    if kush_scheduler {
-        build.env_remove("KUSH_TASK_SCHEDULER");
-    } else {
-        build.env("KUSH_TASK_SCHEDULER", "c");
-    }
     let built = build.output().unwrap();
     assert!(
         built.status.success(),
@@ -458,15 +451,11 @@ fn built_tasks(source: &str, flags: &[&str], kush_scheduler: bool) -> (String, u
             .unwrap()
     };
     assert_eq!(count("allocations"), count("deallocations"), "{stats}");
-    (
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        count("allocations"),
-    )
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// TASKS-SWITCH: the built-in `Task.*` forms on std.sched's `task_loop`
-/// (the default) print what they print on the C scheduler, on both
-/// backends; the loop's own vectors show that it ran.
+/// TASKS-SWITCH: the built-in `Task.*` forms run on std.sched's
+/// `task_loop`, the only scheduler since TASKS-DELETE, on both backends.
 #[test]
 fn builtin_tasks_run_on_the_kush_scheduler() {
     let programs = [
@@ -530,14 +519,7 @@ fn main() -> Unit ! {io, alloc, suspend} {
     ];
     for (source, expected) in programs {
         for flags in native_builds() {
-            let (c_output, c_allocations) = built_tasks(source, &flags, false);
-            assert_eq!(c_output, expected, "C scheduler {flags:?}\n{source}");
-            let (output, allocations) = built_tasks(source, &flags, true);
-            assert_eq!(output, expected, "std.sched {flags:?}\n{source}");
-            assert!(
-                allocations > c_allocations,
-                "{flags:?}: task_loop did not run ({allocations} <= {c_allocations})"
-            );
+            assert_eq!(built_tasks(source, &flags), expected, "{flags:?}\n{source}");
         }
     }
 }

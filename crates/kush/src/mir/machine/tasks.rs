@@ -9,7 +9,8 @@
 //!   when the scheduler picks the task again.
 //! - A task counts two allocations (its control block and stack) from its
 //!   spawn to its join, and the root two for the whole run (kush.c counts a
-//!   result buffer too). A thread is a task that inherits no handlers and is never
+//!   result buffer too). Tasks and threads start with no handler frames (a
+//!   body reaches handlers through the cells it captured). A thread is never
 //!   cancelled; its join yields its payload.
 //! - A panic in a task ends it; its join raises the panic in the joiner.
 //!   `Task.scope` joins its children even when its body panics, after
@@ -496,17 +497,11 @@ impl Machine<'_, '_> {
                 "Task.spawn requires an enclosing Task.scope",
             );
         }
-        // A thread starts with an empty handler stack; a task inherits the
-        // innermost copyable frames that capture nothing.
-        let handlers = if parallel {
-            Vec::new()
-        } else {
-            self.inheritable_handlers()
-        };
+        // A task, like a thread, starts with an empty handler stack: its
+        // body reaches handlers through the cells it captured (T4).
         let id = self.tasks.len();
         let bookkeeping = self.task_bookkeeping();
         let mut record = TaskRecord::new(false, result, bookkeeping);
-        record.handlers = handlers;
         record.start = Some((code_function(body[0])?, body[1]));
         record.preserve = preserve;
         record.parent = (!parallel).then_some(current);

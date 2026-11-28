@@ -506,6 +506,35 @@ Result, Kush loop against the C policy: LLVM yield -2.4%, spawn and join
 -4.0%, scope join -0.5%, echo -0.6% (15 runs; the minimum 110.9M against
 111.6M cycles).
 
+### As built: TASKS-DELETE
+
+What step 6 deletes, read against what was built. The `kush_task_*` entry
+points stayed: they are the mechanism the scheduler drives (stacks, result
+buffers, scope lists, handlers, catch depths), so "delete `kush_task_*`"
+became deleting the C policy.
+
+- Gone from runtime/kush.c: `kush_policy_loop` and its wait list, the C
+  ready ring, the C reactor (`kush_reactor_poll`, `kush_reactor_wake`), the
+  C cancellation walk (`kush_task_request_cancel`), the task fields only
+  they used (`waiter`, `waiting_io`, the deadline and the list links), and
+  `kush_sched_install`. Gone from the compiler: `KUSH_TASK_SCHEDULER`.
+- The compiler exports `std.sched.task_loop` as `kush_sched_task_loop` in
+  every program with tasks, libraries included (they had no scheduler
+  installed before); the runtime calls it, through a weak reference so that
+  a program without tasks links. A program that only waits
+  (`kush_sys_wait_ready` from `main`, through std.net or std.time) needs it
+  too, so a call to that stub also marks the program (`needs_scheduler`),
+  which then loads std.sched; such a program does not start the evaluator's
+  task records, as before.
+- runtime/kush.c's own C harness (tests/fiber_runtime.rs) spawns tasks
+  without a compiled program, so it defines a cut-down
+  `kush_sched_task_loop` of its own.
+- The evaluator's task threads were already gone: since FND-MIR-DEFAULT it
+  keeps an explicit record and call stack per task. Its leftover of the D3
+  inheritance rule, `inheritable_handlers`, returned no frames and is
+  deleted; a task's body reaches handlers through the cells it captured
+  (T4).
+
 ## 8. Decisions (user, 2026-11-27)
 
 Each recommendation below was accepted: T1 fibers, T2 shallow resumption

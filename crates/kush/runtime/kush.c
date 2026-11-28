@@ -3407,7 +3407,6 @@ struct KushTask {
     size_t result_size;
     void (*drop)(void *);
     int state, cancelled, joined, completed, preserve;
-    KushTask *waiter;
     /* TASKS-SWITCH: the scheduler's reply to this task's last request; its
        place in the thread's spawn FIFO until it first runs; and how many
        tasks it spawned since its last request. */
@@ -3429,19 +3428,16 @@ struct KushTask {
     size_t stack_total;
     /* WEB-REACTOR: a task parked in kush_sys_wait_ready, which registered
        its own duplicate of the descriptor one-shot with epoll, tagged with
-       its slot, and removes it when it runs again. wait_deadline is in
-       monotonic ms (-1 for none). The wait's reply is the events, 0 on
-       timeout, or minus the errno. */
-    int waiting_io, wait_shielded;
+       its slot, and removes it when it runs again. The wait's reply is the
+       events, 0 on timeout, or minus the errno. */
+    int wait_shielded;
     /* PANIC-UNWIND-USE: active Task.catch bodies in this task, and whether a
        panic unwound the whole task (its join raises it again). */
     int catch_depth, panicked;
     /* FND-ROWS-PANIC: runtime callbacks in progress where a panic aborts. */
     int nounwind_depth;
-    int64_t wait_deadline;
     /* A WAIT request's timeout in ms (-1 forever). */
     int64_t wait_timeout;
-    KushTask *wait_previous, *wait_next;
 };
 /* Slot table: kush_task_count slots have ever been used, freed ones are on
    kush_free_slots. Runtime bookkeeping uses malloc, not kush_alloc, so the
@@ -3460,10 +3456,6 @@ static KUSH_TLS KushContext kush_scheduler_context;
 static KUSH_TLS void *kush_scheduler_stack = NULL;
 static KUSH_TLS size_t kush_scheduler_stack_total = 0;
 static KUSH_TLS int kush_initialized = 0;
-/* Ready queue of task handles, a ring that doubles when full. */
-static KUSH_TLS uint64_t *kush_ready = NULL;
-static KUSH_TLS int kush_ready_capacity = 0;
-static KUSH_TLS int kush_ready_head = 0, kush_ready_tail = 0, kush_ready_count = 0;
 /* ---- Handler cells (FND-HANDLERS-ONE, docs/one-handler-model.md) ---------
    A capability names a handle activation's cell. A noncapturing handler's
    cell is its code address. The cell of a handler that owns an environment
@@ -3797,32 +3789,6 @@ static void kush_stack_cache_drain(void) {
         (void)munmap(kush_stack_cache[kush_stack_cached], kush_stack_cache_total[kush_stack_cached]);
     }
 }
-/* The ring's capacity is a power of two, so positions wrap with a mask. */
-__attribute__((noinline, cold)) static void kush_ready_grow(void) {
-    int capacity = kush_ready_capacity == 0 ? 64 : kush_ready_capacity * 2;
-    if (capacity <= kush_ready_capacity) kush_panic();
-    uint64_t *ready = (uint64_t *)malloc((size_t)capacity * sizeof(uint64_t));
-    if (ready == NULL) kush_panic();
-    for (int i = 0; i < kush_ready_count; ++i)
-        ready[i] = kush_ready[(kush_ready_head + i) & (kush_ready_capacity - 1)];
-    free(kush_ready);
-    kush_ready = ready;
-    kush_ready_capacity = capacity;
-    kush_ready_head = 0;
-    kush_ready_tail = kush_ready_count;
-}
-static inline void kush_ready_push(KushTask *task) {
-    if (__builtin_expect(kush_ready_count == kush_ready_capacity, 0)) kush_ready_grow();
-    kush_ready[kush_ready_tail] = task->handle;
-    kush_ready_tail = (kush_ready_tail + 1) & (kush_ready_capacity - 1);
-    ++kush_ready_count;
-}
-static inline uint64_t kush_ready_pop(void) {
-    uint64_t handle = kush_ready[kush_ready_head];
-    kush_ready_head = (kush_ready_head + 1) & (kush_ready_capacity - 1);
-    --kush_ready_count;
-    return handle;
-}
 static uint64_t kush_task_handle(int slot) {
     return ((uint64_t)kush_task_generations[slot] << 32) | (uint64_t)(slot + 1);
 }
@@ -3881,64 +3847,12 @@ static void kush_task_release_handlers(KushTask *t) {
     t->handlers = NULL;
 }
 /* ---- WEB-REACTOR: descriptor and timer waits ---------------------------
-   A task waiting for a descriptor or a deadline is BLOCKED on the waiting
-   list. When no task is ready the scheduler sleeps in epoll_wait until a
-   registered descriptor is ready or the nearest deadline; while tasks are
-   ready it still checks every 64 switches so none waits forever. */
+   A waiting task registers its own copy of the descriptor in the thread's
+   epoll set (kush_sys_wait_ready); std.sched's task loop keeps the waiting
+   tasks and their deadlines and sleeps in epoll_wait when none is ready. */
 #include <sys/epoll.h>
 /* Per thread, like the scheduler: each thread has its own reactor. */
 static KUSH_TLS int kush_epoll = -1;
-static KUSH_TLS KushTask *kush_waiting = NULL;
-static KUSH_TLS unsigned kush_reactor_turns = 0;
-static void kush_reactor_wake(KushTask *t, int64_t result) {
-    if (t->wait_previous != NULL) t->wait_previous->wait_next = t->wait_next;
-    else kush_waiting = t->wait_next;
-    if (t->wait_next != NULL) t->wait_next->wait_previous = t->wait_previous;
-    t->wait_previous = t->wait_next = NULL;
-    /* The task removes its descriptor copy itself when it runs again. */
-    t->waiting_io = 0;
-    t->reply = (uint64_t)result;
-    t->state = KUSH_READY;
-    kush_ready_push(t);
-}
-static void kush_reactor_poll(int block) {
-    int timeout = 0;
-    int64_t now = kush_host_now_ms();
-    if (block) {
-        int64_t nearest = -1;
-        for (KushTask *t = kush_waiting; t != NULL; t = t->wait_next)
-            if (t->wait_deadline >= 0 && (nearest < 0 || t->wait_deadline < nearest))
-                nearest = t->wait_deadline;
-        if (nearest < 0) timeout = -1;
-        else if (nearest > now) timeout = nearest - now > 60000 ? 60000 : (int)(nearest - now);
-    }
-    struct epoll_event events[64];
-    int count = 0;
-    if (kush_epoll >= 0) count = epoll_wait(kush_epoll, events, 64, timeout);
-    else if (timeout != 0) (void)poll(NULL, 0, timeout);
-    for (int i = 0; i < count; ++i) {
-        /* Tagged with the waiting task's slot (kush_sys_wait_ready). */
-        uint64_t slot = events[i].data.u64;
-        KushTask *t = slot < (uint64_t)kush_task_count ? kush_tasks[slot] : NULL;
-        /* EPOLLIN, EPOLLOUT, EPOLLERR and EPOLLHUP have poll(2)'s values. */
-        if (t != NULL && t->waiting_io) kush_reactor_wake(t, (int64_t)(events[i].events & 0x1f));
-    }
-    now = kush_host_now_ms();
-    for (KushTask *t = kush_waiting, *next; t != NULL; t = next) {
-        next = t->wait_next;
-        if (t->wait_deadline >= 0 && now >= t->wait_deadline) kush_reactor_wake(t, 0);
-    }
-}
-/* Cancellation is structured (TASK-CANCEL-PROPAGATE): cancelling a task
-   also cancels every unjoined task in its scopes, recursively. */
-static void kush_task_request_cancel(KushTask *t) {
-    if (t->joined || t->state == KUSH_FINISHED) return;
-    t->cancelled = 1;
-    if (t->waiting_io && !t->wait_shielded) kush_reactor_wake(t, -ECANCELED);
-    for (int depth = 0; depth < t->scope_depth; ++depth)
-        for (KushTask *child = t->scope_first[depth]; child != NULL; child = child->next_sibling)
-            kush_task_request_cancel(child);
-}
 /* ---- TASKS-SWITCH: the scheduler protocol (docs/tasks-on-handlers.md) ----
    Task code keeps the mechanism (stacks, results, scopes, handlers, catch
    depths) and asks the scheduler, which keeps the policy (the ready queue,
@@ -3951,7 +3865,7 @@ static void kush_task_request_cancel(KushTask *t) {
    thread's spawn FIFO, and the scheduler queues the count at the parent's
    next request, which is where direct pushes would have put them (nothing
    else is queued while the parent runs); kush_sched_switch_spawned runs
-   the next task of the FIFO. kush_policy_loop is the policy in C. */
+   the next task of the FIFO. The policy is std.sched's `task_loop`. */
 enum {
     KUSH_ASK_YIELD = 1,  /* queue me behind the ready tasks */
     KUSH_ASK_JOIN = 2,   /* wake me when task `slot` finishes */
@@ -3965,13 +3879,6 @@ static KUSH_TLS uint64_t kush_ask_word;
 static KUSH_TLS KushTask *kush_spawn_head = NULL, *kush_spawn_tail = NULL;
 /* Whether this thread's scheduler stack has run (it then has state to free). */
 static KUSH_TLS int kush_scheduler_started = 0;
-/* std.sched's policy loop, `(slot, word) -> Unit`, when the program installs
-   it (TASKS-SWITCH step 2); the C policy otherwise. Set once, before any
-   thread starts. */
-static void (*kush_sched_policy)(int64_t, int64_t) = NULL;
-void kush_sched_install(uint64_t loop) {
-    kush_sched_policy = (void (*)(int64_t, int64_t))(uintptr_t)loop;
-}
 /* From a task (any of its stacks, nested fibers included): switch to the
    scheduler with `word`; its reply. */
 static uint64_t kush_task_ask(int kind, uint64_t slot) {
@@ -3985,8 +3892,8 @@ static uint64_t kush_task_ask(int kind, uint64_t slot) {
     return t->reply;
 }
 /* The scheduler's side of the protocol: std.sched's loop calls these as
-   foreign functions (std.sched `tasks` section); kush_policy_loop calls them
-   too. A slot is one the scheduler was told about, so none is checked. */
+   foreign functions (std.sched, "the scheduler of the built-in tasks"). A
+   slot is one the scheduler was told about, so none is checked. */
 /* Run task `slot` until its next request, which this returns. It reads the
    reply kush_sched_reply gave it, if its request has one (a WAIT). */
 int64_t kush_sched_switch(int64_t slot) {
@@ -4050,77 +3957,15 @@ int64_t kush_sched_wait(int64_t slot) {
 /* The thread's epoll set, where waiting tasks registered their descriptor
    copies tagged with their slot (-1 before the first wait). */
 int64_t kush_sched_epoll(void) { return kush_epoll; }
-/* Park a WAIT on the waiting list with its deadline (the task registered
-   its descriptor already). */
-static void kush_policy_wait(KushTask *t) {
-    int64_t now = kush_host_now_ms();
-    t->wait_deadline = t->wait_timeout < 0 ? -1 : (now < 0 ? 0 : now + t->wait_timeout);
-    t->waiting_io = 1;
-    t->wait_previous = NULL;
-    t->wait_next = kush_waiting;
-    if (kush_waiting != NULL) kush_waiting->wait_previous = t;
-    kush_waiting = t;
-}
-static void kush_policy_loop(void) {
-    /* The request that started the scheduler. */
-    uint64_t slot = kush_current->id;
-    uint64_t word = kush_ask_word;
-    for (;;) {
-        KushTask *t = kush_tasks[slot];
-        if (word & 8)
-            for (int64_t spawned = kush_sched_spawned_count((int64_t)slot); spawned > 0; --spawned)
-                kush_ready_push(kush_spawn_pop());
-        /* A task that goes on at once. */
-        int64_t next = -1;
-        KushTask *target = kush_tasks[(word >> 4) & 0x3fffffff];
-        switch (word & 7) {
-        case KUSH_ASK_YIELD:
-            t->state = KUSH_READY;
-            kush_ready_push(t);
-            break;
-        case KUSH_ASK_JOIN:
-            if (target->state == KUSH_FINISHED) next = (int64_t)slot;
-            else target->waiter = t;
-            break;
-        case KUSH_ASK_CANCEL:
-            if (!target->joined && target->state != KUSH_FINISHED) kush_task_request_cancel(target);
-            next = (int64_t)slot;
-            break;
-        case KUSH_ASK_WAIT:
-            /* The task refused a cancelled wait before asking. */
-            kush_policy_wait(t);
-            break;
-        case KUSH_ASK_FINISH:
-            if (t->waiter != NULL) {
-                t->waiter->state = KUSH_READY;
-                kush_ready_push(t->waiter);
-                t->waiter = NULL;
-            }
-            break;
-        case KUSH_ASK_EXIT:
-            return;
-        default:
-            kush_panic();
-        }
-        while (next < 0) {
-            if (kush_waiting != NULL && (kush_ready_count == 0 || ++kush_reactor_turns % 64 == 0))
-                kush_reactor_poll(kush_ready_count == 0);
-            if (kush_ready_count == 0) {
-                if (kush_waiting != NULL) continue;
-                kush_panic();
-            }
-            KushTask *ready = kush_task_lookup(kush_ready_pop());
-            if (ready == NULL || ready->state == KUSH_FINISHED) continue;
-            next = (int64_t)ready->id;
-        }
-        slot = (uint64_t)next;
-        word = (uint64_t)kush_sched_switch((int64_t)slot);
-    }
-}
+/* The scheduler's stack: std.sched's `task_loop`, which the compiler emits
+   as kush_sched_task_loop in every program with tasks, from the request
+   that started it until the root's EXIT. Weak, so that a program without
+   tasks links without it. */
+extern void kush_sched_task_loop(int64_t first, int64_t word) __attribute__((weak));
 static void kush_scheduler(void) {
     kush_scheduler_started = 1;
-    if (kush_sched_policy != NULL) kush_sched_policy((int64_t)kush_current->id, (int64_t)kush_ask_word);
-    else kush_policy_loop();
+    if (kush_sched_task_loop == NULL) kush_panic();
+    kush_sched_task_loop((int64_t)kush_current->id, (int64_t)kush_ask_word);
     /* EXIT: back to the root, which frees this stack. */
     KushContext ended;
     kush_context_switch(&ended, &kush_current->context);
@@ -4306,13 +4151,10 @@ static void kush_task_finish(void) {
     free(kush_task_generations); kush_task_generations = NULL;
     free(kush_free_slots); kush_free_slots = NULL;
     kush_free_count = 0; kush_task_capacity = 0;
-    free(kush_ready); kush_ready = NULL;
-    kush_ready_capacity = 0; kush_ready_head = kush_ready_tail = kush_ready_count = 0;
     kush_stack_free(kush_scheduler_stack, kush_scheduler_stack_total);
     kush_scheduler_stack = NULL;
     kush_stack_cache_drain();
     if (kush_epoll >= 0) { (void)close(kush_epoll); kush_epoll = -1; }
-    kush_waiting = NULL;
     kush_spawn_head = kush_spawn_tail = NULL;
     kush_initialized = 0;
     kush_current = NULL;

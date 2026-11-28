@@ -10,6 +10,35 @@ const HARNESS: &str = r#"
 
 int64_t kush_entry(void) { return 0; }
 
+/* The scheduler a compiled program gets from std.sched (TASKS-DELETE: the
+   runtime has none of its own), cut down to what this harness asks for:
+   the protocol of runtime/kush.c ("the scheduler protocol") with one FIFO
+   ready ring, joins, yields and spawned batches, and no waits or
+   cancellation. Entries are slots, or -n for the next n spawned tasks. */
+void kush_sched_task_loop(int64_t first, int64_t word) {
+    (void)first;
+    static int64_t ready[256], waiter[256];
+    int head = 0, count = 0;
+    for (int i = 0; i < 256; ++i) waiter[i] = -1;
+    for (;;) {
+        int64_t kind = word & 7, target = (word >> 4) & 0x3fffffff;
+        int64_t slot = (word >> 34) & 0x3fffffff;
+        if (word & 8) ready[(head + count++) % 256] = -kush_sched_spawned_count(slot);
+        if (kind == 1) ready[(head + count++) % 256] = slot;
+        else if (kind == 2) waiter[target] = slot;
+        else if (kind == 5 && waiter[slot] >= 0) {
+            ready[(head + count++) % 256] = waiter[slot];
+            waiter[slot] = -1;
+        } else if (kind == 6) return;
+        else if (kind != 5) abort();
+        if (count == 0) abort();
+        int64_t entry = ready[head];
+        if (entry < -1) ready[head] = entry + 1;
+        else { head = (head + 1) % 256; count -= 1; }
+        word = entry >= 0 ? kush_sched_switch(entry) : kush_sched_switch_spawned();
+    }
+}
+
 static int failures = 0;
 static void check(int ok, const char *name) {
     printf("%s %s\n", ok ? "ok" : "FAILED", name);

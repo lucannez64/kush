@@ -100,16 +100,15 @@ The deterministic reference contract and the native runtime use the same rules:
    once. An ignored handle is still joined at scope exit; its result is discarded
    after cleanup. Dropping a handle never blocks or suspends.
 
-The reference evaluator implements these rules with one OS thread per task and
-strict handoff through scheduler channels: only one task evaluates at a time, and
-the scheduler chooses the next runnable task. The native runtime uses stackful
-coroutines (a hand-written stack switch in the trusted C shim) on one OS
-thread; the scheduling decisions are made by `std.sched.task_loop`, written in
-Kush, which the C task mechanism asks with one-word requests
-(docs/tasks-on-handlers.md, TASKS-SWITCH; `KUSH_TASK_SCHEDULER=c` at build
-time selects the older C scheduler until it is removed). Both are cooperative
-and deterministic for the same program; they do not claim parallel execution or
-cross-thread `Send`/`Sync` semantics.
+The reference evaluator implements these rules with an explicit record and
+call stack per task (`mir/machine/tasks.rs`): only one task evaluates at a
+time, and its scheduler chooses the next runnable task. The native runtime uses
+stackful coroutines (a hand-written stack switch in the trusted C shim) on one
+OS thread; the scheduling decisions are made by `std.sched.task_loop`, written
+in Kush, which the C task mechanism asks with one-word requests
+(docs/tasks-on-handlers.md, TASKS-SWITCH and TASKS-DELETE). Both are
+cooperative and deterministic for the same program; they do not claim parallel
+execution or cross-thread `Send`/`Sync` semantics.
 
 ## Cancellation
 

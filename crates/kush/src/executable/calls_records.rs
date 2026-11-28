@@ -238,6 +238,16 @@ impl Checker<'_, '_> {
                 ),
             ));
         }
+        // TASKS-DELETE: a wait suspends the calling task, `main` included,
+        // on std.sched's scheduler, which the program then needs.
+        if self
+            .functions
+            .foreign_functions
+            .get(&index)
+            .is_some_and(|foreign| foreign.symbol == "kush_sys_wait_ready")
+        {
+            self.functions.uses_waits = true;
+        }
         self.apply_effect_writes(signature.effects);
         let (statements, values) = self.two_phase_arguments(values, ty)?;
         let value = Expr {

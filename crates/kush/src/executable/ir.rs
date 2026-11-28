@@ -310,6 +310,9 @@ pub struct Executable {
     /// `Task.catch`), so native panics unwind: generated code tests the
     /// abort word after calls that may panic.
     pub(crate) uses_unwinding: bool,
+    /// TASKS-DELETE: the program runs std.sched's scheduler: it uses tasks
+    /// or waits on descriptors and timers (`kush_sys_wait_ready`).
+    pub(crate) needs_scheduler: bool,
     /// LANG-STACK-SIZE: `#[stack_size(N)]` on main, in bytes. The native
     /// runtime runs the program on a thread with a stack this large.
     pub(crate) main_stack: Option<u64>,
@@ -323,8 +326,9 @@ pub struct Executable {
     /// specification (and the evaluator's implementation).
     pub(crate) simd_functions: Vec<Option<(String, String)>>,
     /// TASKS-SWITCH: `std.sched.task_loop`, the scheduler of the built-in
-    /// tasks in Kush, when the program loaded std.sched. A native program
-    /// with tasks installs it at its start (see `program::std_task_scheduler`).
+    /// tasks in Kush, when the program loaded std.sched (`check_program`
+    /// loads it for every program with tasks). A native program with tasks
+    /// exports it as `kush_sched_task_loop`, which the runtime calls.
     pub(crate) sched_loop: Option<usize>,
     /// PANIC-LINEAR-CLEANUP: record layout -> the function run on a live
     /// value of it while a panic unwinds (`#[linear(unwind = f)]`).

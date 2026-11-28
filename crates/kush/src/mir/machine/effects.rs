@@ -163,12 +163,6 @@ impl Machine<'_, '_> {
         })
     }
 
-    /// The frames a spawned task inherits: none. A task reaches its handlers
-    /// through the cells its body captured (FND-HANDLERS-ONE-DELETE).
-    pub(super) fn inheritable_handlers(&self) -> Vec<HandlerFrame> {
-        Vec::new()
-    }
-
     /// Pop the innermost handler frame, dropping an environment it still
     /// owns.
     pub(super) fn pop_handler(&mut self) -> Run<()> {

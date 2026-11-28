@@ -601,11 +601,13 @@ fn push_free(free: Vec<i64>, count: i64, slot: i64) -> Vec<i64> ! {alloc} {
 // ---- The scheduler of the built-in tasks (TASKS-SWITCH) ------------------
 // `Task.*` runs on the C runtime's task mechanism: stacks, results, scopes,
 // handlers. A task asks the scheduler for the rest with one word, the kind
-// in the low 3 bits, bit 3 when it spawned since its last request, and a
-// task slot from bit 4, and gets one word back
+// in the low 3 bits, bit 3 when it spawned since its last request, a task
+// slot from bit 4 and the asking task from bit 34, and gets one word back
 // (runtime/kush.c, "the scheduler protocol"). `task_loop` is that
-// scheduler, with the rules of kush_policy_loop: the program installs it at
-// its start, and the runtime runs it on each thread's scheduler stack.
+// scheduler, with the rules of docs/async.md: one FIFO ready queue, spawned
+// tasks queued in spawn order at the parent's next request, a woken task
+// queued at the tail. The compiler exports it as kush_sched_task_loop, and
+// the runtime runs it on each thread's scheduler stack.
 
 foreign "kush_sched_switch" fn task_switch(slot: i64) -> i64 ! {io};
 foreign "kush_sched_reply" fn task_reply(slot: i64, reply: i64) -> Unit ! {io};
@@ -628,8 +630,8 @@ foreign "kush_sched_epoll" fn task_epoll() -> i64 ! {io};
 
 /// Where field `field` of `slot` is in the cold vector: 0 whether it waits
 /// (0 no, 1 yes, 2 shielded), 1 its deadline (-1 for none), 2 its wait's
-/// sequence number, which orders the waits as the C reactor's list does
-/// (the newest first).
+/// sequence number: waits whose deadlines pass together end the newest
+/// first, as the runtime's reactor ordered them before TASKS-DELETE.
 fn cold_slot(slot: i64, field: i64) -> i64 ! {} {
     3 + slot * 3 + field
 }
@@ -728,7 +730,8 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
             count = Int.wrapping_add::<i64>(count, 1);
         } else if kind == 3 {
             // Cancel `target` and its unfinished descendants, depth first
-            // in spawn order, as kush_task_request_cancel does.
+            // in spawn order: a task's scopes from the outermost, each in the
+            // order of its spawns (kush_sched_child walks them).
             let mut pending: Vec<i64> = Vec.with_capacity(8);
             pending = Vec.push(pending, target);
             let mut top = 1;
@@ -827,8 +830,8 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                         timeout = if nearest - now > 60000 { 60000 } else { nearest - now };
                     }
                 }
-                // Up to 64 events, after up to `timeout`, in one call as
-                // the C reactor takes them. Interrupted: the next turn
+                // Up to 64 events, after up to `timeout`, in one call.
+                // Interrupted: the next turn
                 // checks again.
                 let taken = match sys.epoll_wait(ep, timeout) {
                     Result.Ok(found) => found,

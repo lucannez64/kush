@@ -1369,7 +1369,10 @@ struct Functions<'a> {
     uses_tasks: bool,
     uses_threads: bool,
     uses_unwinding: bool,
-    /// TASKS-SWITCH: the unit of std.sched when only `KUSH_TASK_SCHEDULER`
+    /// TASKS-DELETE: some body calls `kush_sys_wait_ready`, which suspends
+    /// on std.sched's scheduler even without `Task.*`.
+    uses_waits: bool,
+    /// TASKS-SWITCH: the unit of std.sched when only the task scheduler
     /// loaded it (no unit imports it). Its fibers do not make the program
     /// use tasks or unwinding.
     implicit_sched: Option<usize>,
@@ -1826,11 +1829,9 @@ fn checked_exports(
 
 pub fn check_program(program: &crate::program::Program) -> Result<Executable> {
     let executable = check_loaded_program(program)?;
-    // TASKS-SWITCH step 2: tasks on std.sched's scheduler, behind a flag.
-    if crate::program::std_task_scheduler()
-        && executable.uses_tasks
-        && executable.sched_loop.is_none()
-    {
+    // TASKS-SWITCH: tasks and waits run on std.sched's scheduler, so a
+    // program that uses them is checked again with std.sched loaded.
+    if executable.needs_scheduler && executable.sched_loop.is_none() {
         return check_loaded_program(&program.with_std_module(&["std", "sched"])?);
     }
     Ok(executable)
@@ -1956,6 +1957,7 @@ fn check_program_pass(
         uses_tasks: false,
         uses_threads: false,
         uses_unwinding: false,
+        uses_waits: false,
         implicit_sched: program
             .units
             .iter()
@@ -2938,17 +2940,14 @@ fn check_program_pass(
             Some((ty, declared.ast.name.clone()))
         })
         .collect();
-    // Only behind the flag: a program may import std.sched for itself.
-    let scheduler = crate::program::std_task_scheduler();
     let sched_loop = functions.signatures.iter().position(|signature| {
         let binding = signature.binding;
-        scheduler
-            && resolution
-                .unit_of
-                .get(&binding)
-                .filter(|&&unit| unit != 0)
-                .and_then(|&unit| resolution.units.get(unit))
-                .is_some_and(|path| path.len() == 2 && path[0] == "std" && path[1] == "sched")
+        resolution
+            .unit_of
+            .get(&binding)
+            .filter(|&&unit| unit != 0)
+            .and_then(|&unit| resolution.units.get(unit))
+            .is_some_and(|path| path.len() == 2 && path[0] == "std" && path[1] == "sched")
             && functions.declared.get(&binding).is_some_and(|declared| {
                 declared.self_ty.is_none() && declared.ast.name == "task_loop"
             })
@@ -2968,6 +2967,7 @@ fn check_program_pass(
         discharged: sorted_obligations(&functions.discharged),
         uses_tasks: functions.uses_tasks,
         uses_unwinding: functions.uses_unwinding,
+        needs_scheduler: functions.uses_tasks || functions.uses_waits,
         main_stack,
         // A channel type anywhere needs the threaded runtime (its drop glue).
         uses_threads: functions.uses_threads
