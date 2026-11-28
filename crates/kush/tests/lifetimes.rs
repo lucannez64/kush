@@ -1283,7 +1283,9 @@ fn elided_results_work_across_modules_and_same_task_suspension() {
     .unwrap();
     let checked = kush::executable::check_program(&program).unwrap();
     assert_eq!(checked.evaluate(&mut Vec::new()).unwrap(), 20);
-    agrees(
+    // A task program: the scheduler's own allocations are not the
+    // evaluator's.
+    agrees_balanced(
         r#"
         fn tail(view: &[i64]) -> &[i64] ! {} { view[1..] }
         fn main() -> Unit ! {io, suspend} {

@@ -420,6 +420,15 @@ in three steps:
   Kush loop is at least as fast as it on every kernel of benchmarks/tasks,
   which is stricter than T5. That work is STD-SCHED-FAST.
 
+- Step 3 (D4 and the default). D4 holds as built: each OS thread's
+  scheduler starts at its first request, with `main` (or the thread's body)
+  as the root task in slot 0 on its own stack, and a `Task.scope` records
+  its children in the C scope lists and joins them with JOIN requests. The
+  default is now `std.sched.task_loop`; `KUSH_TASK_SCHEDULER=c` keeps the C
+  policy until TASKS-DELETE. A task program is checked twice (the second
+  time with std.sched loaded). Two tests pinned the C path's allocation
+  counts and now count the loop's six vectors.
+
 ### As built: STD-SCHED-FAST (the Kush loop at the C policy's speed)
 
 What closed the gap, in the order it was found (perf stat on

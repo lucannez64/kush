@@ -103,9 +103,13 @@ The deterministic reference contract and the native runtime use the same rules:
 The reference evaluator implements these rules with one OS thread per task and
 strict handoff through scheduler channels: only one task evaluates at a time, and
 the scheduler chooses the next runnable task. The native runtime uses stackful
-coroutines (`ucontext` in the trusted C shim) on one OS thread. Both are
-cooperative and deterministic for the same program; they do not claim parallel
-execution or cross-thread `Send`/`Sync` semantics.
+coroutines (a hand-written stack switch in the trusted C shim) on one OS
+thread; the scheduling decisions are made by `std.sched.task_loop`, written in
+Kush, which the C task mechanism asks with one-word requests
+(docs/tasks-on-handlers.md, TASKS-SWITCH; `KUSH_TASK_SCHEDULER=c` at build
+time selects the older C scheduler until it is removed). Both are cooperative
+and deterministic for the same program; they do not claim parallel execution or
+cross-thread `Send`/`Sync` semantics.
 
 ## Cancellation
 

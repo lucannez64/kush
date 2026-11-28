@@ -431,10 +431,11 @@ fn built_tasks(source: &str, flags: &[&str], kush_scheduler: bool) -> (String, u
         .args(["build", "main.kush", "-o", "program", "--stats"])
         .args(flags)
         .env_remove("KUSH_BACKEND");
+    // The default since TASKS-SWITCH step 3; `c` keeps the C scheduler.
     if kush_scheduler {
-        build.env("KUSH_TASK_SCHEDULER", "std");
-    } else {
         build.env_remove("KUSH_TASK_SCHEDULER");
+    } else {
+        build.env("KUSH_TASK_SCHEDULER", "c");
     }
     let built = build.output().unwrap();
     assert!(
@@ -463,9 +464,9 @@ fn built_tasks(source: &str, flags: &[&str], kush_scheduler: bool) -> (String, u
     )
 }
 
-/// TASKS-SWITCH step 2: the built-in `Task.*` forms on std.sched's
-/// `task_loop` print what they print on the C scheduler, on both backends;
-/// the loop's own vectors show that it ran.
+/// TASKS-SWITCH: the built-in `Task.*` forms on std.sched's `task_loop`
+/// (the default) print what they print on the C scheduler, on both
+/// backends; the loop's own vectors show that it ran.
 #[test]
 fn builtin_tasks_run_on_the_kush_scheduler() {
     let programs = [

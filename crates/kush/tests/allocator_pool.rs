@@ -482,9 +482,14 @@ fn task_blocks_use_the_same_header_aware_path_and_stats_are_unchanged() {
     let stats = parse_stats(stats_line(&run));
     // The reference evaluator models tasks without native stacks, so the task
     // test pins the native totals instead of comparing them with the reference.
-    assert_eq!(stats.allocations, 8, "root, scheduler stack, two spawns");
-    assert_eq!(stats.deallocations, 8);
-    assert_eq!(stats.peak_live, 5);
+    // TASKS-SWITCH: std.sched's task loop adds its 5 per-slot vectors and
+    // its ready ring, live while the scheduler runs.
+    assert_eq!(
+        stats.allocations, 14,
+        "root, scheduler stack, two spawns, the task loop's six vectors"
+    );
+    assert_eq!(stats.deallocations, 14);
+    assert_eq!(stats.peak_live, 11);
     assert_eq!(stats.buffer_growths, 0);
     let pool = pool_line(&run).expect("missing allocator-pool line");
     // A task control block holds a saved stack pointer, not a ucontext
@@ -495,10 +500,13 @@ fn task_blocks_use_the_same_header_aware_path_and_stats_are_unchanged() {
         "the second task reuses the first one's blocks"
     );
     assert_eq!(pool.releases, 0, "nothing is too large for the pool");
-    assert_eq!(pool.drained, 3, "a result buffer and two control blocks");
+    assert_eq!(
+        pool.drained, 9,
+        "a result buffer, two control blocks and the task loop's six vectors"
+    );
     assert!(
-        pool.peak_retained <= 3 * 1024,
-        "three pooled blocks, each at most the pool's 1 KiB limit"
+        pool.peak_retained <= 9 * 1024,
+        "nine pooled blocks, each at most the pool's 1 KiB limit"
     );
 }
 
