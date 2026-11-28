@@ -1694,10 +1694,29 @@ pub(crate) enum FiberOp {
     /// The capability of a fiber's operation inside its body: the cell of
     /// the handler that suspends the running fiber (no operands).
     Cell { handler: usize },
-    /// `Fiber.start(&mut f)` (operand 0, the reference).
-    Start { step: FiberStepShape },
-    /// `Fiber.resume(&mut f, reply)` (operands 0 and 1).
-    Resume { step: FiberStepShape },
+    /// `Fiber.start(&mut f)` (operand 0, the reference). With `caught`,
+    /// `Fiber.try_start`: a panic in the fiber is returned, not raised.
+    Start {
+        step: FiberStepShape,
+        caught: Option<FiberCaughtShape>,
+    },
+    /// `Fiber.resume(&mut f, reply)` (operands 0 and 1); `Fiber.try_resume`
+    /// with `caught`.
+    Resume {
+        step: FiberStepShape,
+        caught: Option<FiberCaughtShape>,
+    },
+}
+/// The `Result<FiberStep<A, T>, Panic>` that `Fiber.try_start` and
+/// `Fiber.try_resume` return (STD-SCHED-PANIC).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FiberCaughtShape {
+    pub ok_tag: usize,
+    pub err_tag: usize,
+    /// The `Panic` payload of `Err`.
+    pub panic: Type,
+    /// The `Result` enum.
+    pub ty: Type,
 }
 impl Expr {
     /// Visit every direct child expression, expanding blocks into their

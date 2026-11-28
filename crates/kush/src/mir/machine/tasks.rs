@@ -330,13 +330,13 @@ impl Machine<'_, '_> {
                 Ok(Flow::Done(vec![id as i64]))
             }
             FiberOp::Cell { .. } => Ok(Flow::Done(vec![FIBER_CELL])),
-            FiberOp::Start { step } => {
+            FiberOp::Start { step, caught } => {
                 let fiber = self.memory.load(words[0][0], 1)?[0] as usize;
-                self.fiber_run(fiber, None, step)
+                self.fiber_run(fiber, None, step, caught)
             }
-            FiberOp::Resume { step } => {
+            FiberOp::Resume { step, caught } => {
                 let fiber = self.memory.load(words[0][0], 1)?[0] as usize;
-                self.fiber_run(fiber, Some(words[1].clone()), step)
+                self.fiber_run(fiber, Some(words[1].clone()), step, caught)
             }
         }
     }
@@ -348,6 +348,7 @@ impl Machine<'_, '_> {
         fiber: usize,
         reply: Option<Words>,
         step: crate::executable::FiberStepShape,
+        caught: Option<crate::executable::FiberCaughtShape>,
     ) -> Run<Flow> {
         let runnable = fiber < self.tasks.len()
             && self.tasks[fiber].fiber
@@ -367,25 +368,35 @@ impl Machine<'_, '_> {
         self.ready.push_front(fiber);
         self.tasks[current].state = State::Blocked;
         Ok(Flow::Suspend(Box::new(move |machine, _| {
-            match machine.tasks[fiber].outcome.clone() {
-                Some(Outcome::Completed(words, _)) => Ok(Flow::Done(machine.encode_variant(
-                    step.ty,
-                    step.finished_tag,
-                    words,
-                ))),
-                Some(Outcome::Failed(error)) => Ok(Flow::Panic(error)),
-                Some(Outcome::Cancelled) => fault("a fiber is never cancelled"),
+            // `Fiber.try_*` wraps the step in `Ok`, and returns a panic as
+            // `Err(Panic)`.
+            let step_words = match machine.tasks[fiber].outcome.clone() {
+                Some(Outcome::Completed(words, _)) => {
+                    machine.encode_variant(step.ty, step.finished_tag, words)
+                }
+                Some(Outcome::Failed(error)) => {
+                    let Some(caught) = caught else {
+                        return Ok(Flow::Panic(error));
+                    };
+                    let panic = vec![0; machine.width(caught.panic)];
+                    return Ok(Flow::Done(machine.encode_variant(
+                        caught.ty,
+                        caught.err_tag,
+                        panic,
+                    )));
+                }
+                Some(Outcome::Cancelled) => return fault("a fiber is never cancelled"),
                 None => {
                     let Some(request) = machine.tasks[fiber].exchange.take() else {
                         return fault("a fiber stopped without a request");
                     };
-                    Ok(Flow::Done(machine.encode_variant(
-                        step.ty,
-                        step.performed_tag,
-                        request,
-                    )))
+                    machine.encode_variant(step.ty, step.performed_tag, request)
                 }
-            }
+            };
+            Ok(Flow::Done(match caught {
+                Some(caught) => machine.encode_variant(caught.ty, caught.ok_tag, step_words),
+                None => step_words,
+            }))
         })))
     }
 

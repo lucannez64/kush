@@ -8,7 +8,9 @@
 //! `FiberStep.Performed(a)`. `Fiber.resume(&mut f, r)` continues the fiber
 //! with `r` as the perform's result; when the body returns, the resumer
 //! receives `FiberStep.Finished(t)`. The capability pass gives the body the
-//! fiber's cell as `Op`'s capability.
+//! fiber's cell as `Op`'s capability. `Fiber.try_start`/`Fiber.try_resume`
+//! return `Result<FiberStep<A, T>, Panic>`: a panic that unwound the fiber
+//! comes back as `Err`, and the fiber is finished (STD-SCHED-PANIC).
 use super::*;
 
 impl Checker<'_, '_> {
@@ -27,7 +29,9 @@ impl Checker<'_, '_> {
         self.functions.uses_unwinding = true;
         let value = match name {
             "Fiber.new" => self.fiber_new(explicit, arguments, span)?,
-            "Fiber.start" | "Fiber.resume" => self.fiber_run(name, explicit, arguments, span)?,
+            "Fiber.start" | "Fiber.resume" | "Fiber.try_start" | "Fiber.try_resume" => {
+                self.fiber_run(name, explicit, arguments, span)?
+            }
             _ => {
                 return Err(Diagnostic::new(
                     span,
@@ -203,15 +207,17 @@ impl Checker<'_, '_> {
         arguments: &[ast::Expr],
         span: Span,
     ) -> Result<Expr> {
-        let resuming = name == "Fiber.resume";
+        let resuming = matches!(name, "Fiber.resume" | "Fiber.try_resume");
+        // `try_`: a panic in the fiber comes back as `Err(Panic)`.
+        let catching = name.starts_with("Fiber.try_");
         let count = if resuming { 2 } else { 1 };
         if explicit.is_some() || arguments.len() != count {
             return Err(Diagnostic::new(
                 span,
                 if resuming {
-                    "Fiber.resume expects a &mut Fiber and the reply"
+                    format!("{name} expects a &mut Fiber and the reply")
                 } else {
-                    "Fiber.start expects a &mut Fiber"
+                    format!("{name} expects a &mut Fiber")
                 },
             ));
         }
@@ -236,17 +242,28 @@ impl Checker<'_, '_> {
         // Running the fiber does what its body does.
         self.require(signature.effects, span)?;
         let step = self.types.fiber_step(request, signature.result, span)?;
+        let caught = if catching {
+            let (ty, shape) = self.types.catch_result(step.ty, span)?;
+            Some(FiberCaughtShape {
+                ok_tag: shape.ok_tag,
+                err_tag: shape.err_tag,
+                panic: shape.error,
+                ty,
+            })
+        } else {
+            None
+        };
         let mut operands = vec![fiber];
         let op = if resuming {
             let value = self.expr_expected(&arguments[1], Some(reply))?;
             operands.push(self.coerce_argument(value, reply, span)?);
-            FiberOp::Resume { step }
+            FiberOp::Resume { step, caught }
         } else {
-            FiberOp::Start { step }
+            FiberOp::Start { step, caught }
         };
         Ok(Expr {
             kind: ExprKind::Fiber { op, operands },
-            ty: step.ty,
+            ty: caught.map_or(step.ty, |caught| caught.ty),
             span,
             resource: None,
         })

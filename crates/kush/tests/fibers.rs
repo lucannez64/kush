@@ -215,6 +215,43 @@ fn main() -> Unit ! {{io, alloc, suspend}} {{
     agree(&source, "5\n99\n");
 }
 
+/// `Fiber.try_start` and `Fiber.try_resume` wrap each step in `Ok`, and
+/// return a panic that unwound the fiber as `Err`; the fiber is finished.
+#[test]
+fn try_steps_return_a_fiber_panic() {
+    agree(
+        &format!(
+            "{PRELUDE}
+fn shaky(x: i64) -> i64 ! {{Emit}} {{
+    let reply = perform Emit(x);
+    reply / (reply - 3)
+}}
+
+fn main() -> Unit ! {{io, alloc}} {{
+    let mut f = Fiber.new::<Emit>(fn() -> i64 ! {{Emit}} {{ shaky(5) }});
+    match Fiber.try_start(&mut f) {{
+        Result.Ok(FiberStep.Performed(request)) => print_i64(request),
+        Result.Ok(FiberStep.Finished(_)) => print_i64(-1),
+        Result.Err(_) => print_i64(-2),
+    }}
+    match Fiber.try_resume(&mut f, 3) {{
+        Result.Ok(FiberStep.Performed(_)) => print_i64(-3),
+        Result.Ok(FiberStep.Finished(value)) => print_i64(value),
+        Result.Err(_) => print_i64(77),
+    }}
+    let mut g = Fiber.new::<Emit>(fn() -> i64 ! {{Emit}} {{ shaky(6) }});
+    Fiber.try_start(&mut g);
+    match Fiber.try_resume(&mut g, 9) {{
+        Result.Ok(FiberStep.Performed(_)) => print_i64(-4),
+        Result.Ok(FiberStep.Finished(value)) => print_i64(value),
+        Result.Err(_) => print_i64(-5),
+    }}
+}}"
+        ),
+        "5\n77\n1\n",
+    );
+}
+
 /// A fiber is started once, then resumed only while it is suspended;
 /// anything else is a panic a catch stops.
 #[test]

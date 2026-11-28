@@ -93,6 +93,15 @@ fn agree(source: &str, expected: &str) {
 const PRELUDE: &str = "
 use std.sched;
 use std.sched.Sched;
+use std.result.Result;
+use std.task.TaskExit;
+
+fn done(exit: TaskExit<i64>) -> i64 ! {} {
+    match exit {
+        TaskExit.Completed(value) => value,
+        TaskExit.Cancelled => -1,
+    }
+}
 ";
 
 /// The example of docs/async.md and reference chapter 8, on `std.sched`:
@@ -113,8 +122,8 @@ fn main() -> Unit ! {{io, alloc}} {{
     let root = sched.run(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{
         let a = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{ worker(1) }}));
         let b = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{ worker(2) }}));
-        print_i64(sched.join(a));
-        print_i64(sched.join(b));
+        print_i64(done(sched.join(a)));
+        print_i64(done(sched.join(b)));
         40
     }}));
     print_i64(root);
@@ -148,13 +157,13 @@ fn main() -> Unit ! {{io, alloc}} {{
         let late = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{ slow(1, 3) }}));
         let early = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{ slow(2, 0) }}));
         let waiter = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{
-            let value = sched.join(late);
+            let value = done(sched.join(late));
             print_i64(value + 1);
             0
         }}));
         sched.yield_now();
-        print_i64(sched.join(early));
-        let _ = sched.join(waiter);
+        print_i64(done(sched.join(early)));
+        let _ = done(sched.join(waiter));
         // A thousand short tasks reuse a few slots.
         let mut sum = 0;
         let mut i = 0;
@@ -163,7 +172,7 @@ fn main() -> Unit ! {{io, alloc}} {{
                 sched.yield_now();
                 3
             }}));
-            sum = sum + sched.join(task);
+            sum = sum + done(sched.join(task));
             i = i + 1;
         }}
         sum
@@ -175,10 +184,102 @@ fn main() -> Unit ! {{io, alloc}} {{
     );
 }
 
+/// Cancellation is cooperative and reaches descendants: a cancelled task
+/// sees it at `yield_now`, and finishing after it makes the join
+/// `Cancelled`.
+#[test]
+fn cancellation_reaches_descendants_and_ends_as_cancelled() {
+    agree(
+        &format!(
+            "{PRELUDE}
+fn worker(id: i64) -> i64 ! {{io, Sched}} {{
+    let mut rounds = 0;
+    while !sched.yield_now() {{
+        rounds = rounds + 1;
+    }}
+    print_i64(id);
+    rounds
+}}
+
+fn main() -> Unit ! {{io, alloc}} {{
+    let root = sched.run(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{
+        let a = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{ worker(1) }}));
+        let b = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{
+            let c = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{ worker(3) }}));
+            done(sched.join(c)) * 100
+        }}));
+        let _ = sched.yield_now();
+        let _ = sched.yield_now();
+        // Cancels b and the task b spawned.
+        sched.cancel(b);
+        print_i64(done(sched.join(b)));
+        sched.cancel(a);
+        print_i64(done(sched.join(a)));
+        // A finished or stale handle: nothing happens.
+        sched.cancel(a);
+        if sched.check_cancel() {{ print_i64(1); }} else {{ print_i64(0); }}
+        7
+    }}));
+    print_i64(root);
+}}"
+        ),
+        "3\n-1\n1\n-1\n0\n7\n",
+    );
+}
+
+/// A task's panic ends it and is raised in its joiner; one nobody joins is
+/// raised by `run` once the others ran. Both reach a catch around `run`.
+#[test]
+fn a_task_panic_is_raised_at_its_join_or_by_run() {
+    agree(
+        &format!(
+            "{PRELUDE}
+fn boom(x: i64) -> i64 ! {{}} {{
+    x / (x - x)
+}}
+
+fn main() -> Unit ! {{io, alloc, suspend}} {{
+    let joined = Task.catch(fn() -> i64 ! {{io, alloc, suspend}} {{
+        sched.run(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{
+            let p = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{
+                let _ = sched.yield_now();
+                print_i64(1);
+                boom(3)
+            }}));
+            let q = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{
+                print_i64(2);
+                5
+            }}));
+            // Raises p's panic here.
+            let _ = done(sched.join(p));
+            done(sched.join(q))
+        }}))
+    }});
+    match joined {{
+        Result.Ok(value) => print_i64(value),
+        Result.Err(_) => print_i64(99),
+    }}
+    let unjoined = Task.catch(fn() -> i64 ! {{io, alloc, suspend}} {{
+        sched.run(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{
+            let _ = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{ boom(1) }}));
+            print_i64(4);
+            4
+        }}))
+    }});
+    match unjoined {{
+        Result.Ok(value) => print_i64(value),
+        Result.Err(_) => print_i64(98),
+    }}
+}}"
+        ),
+        "2\n1\n99\n4\n98\n",
+    );
+}
+
 /// A handle is joined once, by another task, while its task is current.
 #[test]
 fn a_bad_join_panics() {
-    for join in ["sched.join(5)", "sched.join(0)"] {
+    for join in ["done(sched.join(5))", "done(sched.join(0))"] {
         let source = format!(
             "{PRELUDE}
 fn main() -> Unit ! {{io, alloc}} {{

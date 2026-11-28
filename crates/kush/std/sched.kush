@@ -9,37 +9,85 @@ module std.sched;
 // A task is a fiber whose body performs `Sched`; `run` is the scheduler
 // loop. Task results are `i64` here. The checked `Task.*` forms will lower
 // to this scheduler later (TASKS-SWITCH).
+//
+// Cancellation is cooperative, as for `Task` (docs/async.md): `cancel` sets
+// a bit on the task and on its unfinished descendants, which they see at
+// `yield_now` or `check_cancel`; a task that finishes with the bit set is
+// joined as `Cancelled`. A task's panic ends it and is raised again in the
+// task that joins it, or by `run` when nobody does.
 use std.fiber.FiberStep;
+use std.result.Result;
+use std.task.Panic;
+use std.task.TaskExit;
 
 /// A task: a fiber that asks the scheduler for things through `Sched`.
-pub type Job = Fiber<Request, i64, once fn() -> i64 ! {io, alloc}>;
+pub type Job = Fiber<Request, Reply, once fn() -> i64 ! {io, alloc}>;
 
 /// What a task asks the scheduler for.
 pub enum Request {
-    /// Let the other ready tasks run first; replies 0.
+    /// Let the other ready tasks run first; replies whether this task's
+    /// cancellation was requested (1) or not (0).
     Yield,
     /// Run a new task; replies its handle.
     Spawn(Job),
-    /// Wait for a task to finish; replies its result.
+    /// Wait for a task to finish; replies its result, `Cancelled` or
+    /// `Panicked`.
     Join(i64),
+    /// Request a task's cancellation, and its descendants'; replies 0.
+    Cancel(i64),
+    /// Whether this task's cancellation was requested, as for `Yield`.
+    CheckCancel,
 }
 
-pub effect Sched: Request -> i64;
+/// The scheduler's answer to a `Request`.
+pub enum Reply {
+    Value(i64),
+    Cancelled,
+    Panicked,
+}
 
-/// Let the other ready tasks run first.
-pub fn yield_now() -> Unit ! {Sched} {
-    perform Sched(Request.Yield);
+pub effect Sched: Request -> Reply;
+
+fn value_of(reply: Reply) -> i64 ! {} {
+    match reply {
+        Reply.Value(value) => value,
+        Reply.Cancelled => 0,
+        Reply.Panicked => 0,
+    }
+}
+
+/// Let the other ready tasks run first; whether this task's cancellation
+/// was requested.
+pub fn yield_now() -> Bool ! {Sched} {
+    value_of(perform Sched(Request.Yield)) != 0
+}
+
+/// Whether this task's cancellation was requested.
+pub fn check_cancel() -> Bool ! {Sched} {
+    value_of(perform Sched(Request.CheckCancel)) != 0
 }
 
 /// Run `task` after the tasks that are ready now; its handle.
 pub fn spawn(task: Job) -> i64 ! {Sched} {
-    perform Sched(Request.Spawn(task))
+    value_of(perform Sched(Request.Spawn(task)))
 }
 
-/// Wait until the task behind `handle` finishes; its result. A handle is
-/// joined at most once.
-pub fn join(handle: i64) -> i64 ! {Sched} {
-    perform Sched(Request.Join(handle))
+/// Request the cancellation of the task behind `handle` and of every
+/// unfinished task it spawned, and theirs. It does not wait.
+pub fn cancel(handle: i64) -> Unit ! {Sched} {
+    perform Sched(Request.Cancel(handle));
+}
+
+/// Wait until the task behind `handle` finishes: `Completed` with its
+/// result, or `Cancelled` when it finished after its cancellation was
+/// requested. A panic in the task is raised again here. A handle is joined
+/// at most once.
+pub fn join(handle: i64) -> TaskExit<i64> ! {Sched} {
+    match perform Sched(Request.Join(handle)) {
+        Reply.Value(value) => TaskExit.Completed(value),
+        Reply.Cancelled => TaskExit.Cancelled,
+        Reply.Panicked => panic(),
+    }
 }
 
 // The ready queue is a ring of slots whose size is a power of two: the
@@ -80,9 +128,52 @@ fn handle_of(slot: i64, generation: i64) -> i64 ! {} {
     generation * 4294967296 + slot
 }
 
+/// The reply to `Yield` and `CheckCancel`.
+fn flag(bit: Bool) -> Reply ! {} {
+    if bit { Reply.Value(1) } else { Reply.Value(0) }
+}
+
+fn panicked(reply: Reply) -> Bool ! {} {
+    match reply {
+        Reply.Panicked => true,
+        Reply.Value(_) => false,
+        Reply.Cancelled => false,
+    }
+}
+
+/// Request the cancellation of `root` and of its unfinished descendants
+/// (each task records its parent's handle).
+fn cancel_tree(
+    cancelled: Vec<Bool>,
+    states: &Vec<i64>,
+    parents: &Vec<i64>,
+    generations: &Vec<i64>,
+    root: i64,
+) -> Vec<Bool> ! {alloc} {
+    let mut cancelled = cancelled;
+    let mut pending: Vec<i64> = Vec.with_capacity(4);
+    pending = Vec.push(pending, root);
+    let mut next = 0;
+    while next < Vec.len(&pending) {
+        let task = Vec.get(&pending, next);
+        next = next + 1;
+        cancelled = Vec.set(cancelled, task, true);
+        let handle = handle_of(task, Vec.get(generations, task));
+        let mut other = 0;
+        while other < Vec.len(parents) {
+            if Vec.get(parents, other) == handle && Vec.get(states, other) != 2 {
+                pending = Vec.push(pending, other);
+            }
+            other = other + 1;
+        }
+    }
+    cancelled
+}
+
 /// Run `root` and every task it spawns until none is ready; the root's
-/// result. A task still blocked then (a join that can never end) is
-/// dropped, which unwinds it.
+/// result (0 when it was cancelled). A task still blocked then (a join that
+/// can never end) is dropped, which unwinds it. The panic of a task that
+/// nobody joined is raised here, after the others ran.
 pub fn run(root: Job) -> i64 ! {io, alloc} {
     let mut fibers: Vec<Job> = Vec.with_capacity(8);
     fibers = Vec.push(fibers, root);
@@ -91,13 +182,22 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
     states = Vec.push(states, 0);
     let mut generations: Vec<i64> = Vec.with_capacity(8);
     generations = Vec.push(generations, 0);
-    let mut results: Vec<i64> = Vec.with_capacity(8);
-    results = Vec.push(results, 0);
-    let mut replies: Vec<i64> = Vec.with_capacity(8);
-    replies = Vec.push(replies, 0);
+    // How each finished task ended, for its join.
+    let mut outcomes: Vec<Reply> = Vec.with_capacity(8);
+    outcomes = Vec.push(outcomes, Reply.Value(0));
+    let mut replies: Vec<Reply> = Vec.with_capacity(8);
+    replies = Vec.push(replies, Reply.Value(0));
     // The slot of the task waiting in a join of this one, or -1.
     let mut waiters: Vec<i64> = Vec.with_capacity(8);
     waiters = Vec.push(waiters, -1);
+    // The handle of the task that spawned each one (-1 for the root), and
+    // whether its cancellation was requested.
+    let mut parents: Vec<i64> = Vec.with_capacity(8);
+    parents = Vec.push(parents, -1);
+    let mut cancelled: Vec<Bool> = Vec.with_capacity(8);
+    cancelled = Vec.push(cancelled, false);
+    // Finished tasks that panicked and that nobody has joined yet.
+    let mut unjoined_panics = 0;
     // Slots of joined tasks, for reuse: `free[0..free_count]`.
     let mut free: Vec<i64> = Vec.with_capacity(8);
     let mut free_count = 0;
@@ -123,13 +223,16 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
         } else {
             let step = if Vec.get(&states, slot) == 0 {
                 states = Vec.set(states, slot, 1);
-                Fiber.start(&mut fibers[slot])
+                Fiber.try_start(&mut fibers[slot])
             } else {
-                Fiber.resume(&mut fibers[slot], Vec.get(&replies, slot))
+                Fiber.try_resume(&mut fibers[slot], Vec.get(&replies, slot))
             };
+            // Set when the task ended, with how.
+            let mut ended = false;
+            let mut outcome = Reply.Value(0);
             match step {
-                FiberStep.Performed(Request.Yield) => {
-                    // `yield_now` ignores its reply.
+                Result.Ok(FiberStep.Performed(Request.Yield)) => {
+                    replies = Vec.set(replies, slot, flag(Vec.get(&cancelled, slot)));
                     if count == Vec.len(&ready) {
                         ready = ring_grow(ready, head);
                     }
@@ -137,7 +240,12 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
                     ready = Vec.set(ready, at, slot);
                     count = count + 1;
                 },
-                FiberStep.Performed(Request.Spawn(task)) => {
+                Result.Ok(FiberStep.Performed(Request.CheckCancel)) => {
+                    replies = Vec.set(replies, slot, flag(Vec.get(&cancelled, slot)));
+                    current = slot;
+                },
+                Result.Ok(FiberStep.Performed(Request.Spawn(task))) => {
+                    let parent = handle_of(slot, Vec.get(&generations, slot));
                     let mut child = Vec.len(&fibers);
                     if free_count > 0 {
                         free_count = free_count - 1;
@@ -148,13 +256,17 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
                         let generation = Vec.get(&generations, child) + 1;
                         generations = Vec.set(generations, child, generation);
                         waiters = Vec.set(waiters, child, -1);
+                        parents = Vec.set(parents, child, parent);
+                        cancelled = Vec.set(cancelled, child, false);
                     } else {
                         fibers = Vec.push(fibers, task);
                         states = Vec.push(states, 0);
                         generations = Vec.push(generations, 0);
-                        results = Vec.push(results, 0);
-                        replies = Vec.push(replies, 0);
+                        outcomes = Vec.push(outcomes, Reply.Value(0));
+                        replies = Vec.push(replies, Reply.Value(0));
                         waiters = Vec.push(waiters, -1);
+                        parents = Vec.push(parents, parent);
+                        cancelled = Vec.push(cancelled, false);
                     }
                     if count == Vec.len(&ready) {
                         ready = ring_grow(ready, head);
@@ -162,10 +274,23 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
                     let at = (head + count) & (Vec.len(&ready) - 1);
                     ready = Vec.set(ready, at, child);
                     count = count + 1;
-                    replies = Vec.set(replies, slot, handle_of(child, Vec.get(&generations, child)));
+                    let handle = handle_of(child, Vec.get(&generations, child));
+                    replies = Vec.set(replies, slot, Reply.Value(handle));
                     current = slot;
                 },
-                FiberStep.Performed(Request.Join(handle)) => {
+                Result.Ok(FiberStep.Performed(Request.Cancel(handle))) => {
+                    let target = handle & 4294967295;
+                    // A stale handle, or a finished task: nothing to do.
+                    if target < Vec.len(&fibers)
+                        && handle_of(target, Vec.get(&generations, target)) == handle
+                        && Vec.get(&states, target) != 2
+                    {
+                        cancelled = cancel_tree(cancelled, &states, &parents, &generations, target);
+                    }
+                    replies = Vec.set(replies, slot, Reply.Value(0));
+                    current = slot;
+                },
+                Result.Ok(FiberStep.Performed(Request.Join(handle))) => {
                     let target = handle & 4294967295;
                     if target < 0
                         || target >= Vec.len(&fibers)
@@ -177,7 +302,13 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
                         panic();
                     }
                     if Vec.get(&states, target) == 2 {
-                        replies = Vec.set(replies, slot, Vec.get(&results, target));
+                        let outcome = Vec.get(&outcomes, target);
+                        if panicked(outcome) {
+                            unjoined_panics = unjoined_panics - 1;
+                        }
+                        replies = Vec.set(replies, slot, outcome);
+                        // Joined: a second join of the handle panics.
+                        waiters = Vec.set(waiters, target, slot);
                         free = push_free(free, free_count, target);
                         free_count = free_count + 1;
                         current = slot;
@@ -185,27 +316,45 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
                         waiters = Vec.set(waiters, target, slot);
                     }
                 },
-                FiberStep.Finished(value) => {
-                    states = Vec.set(states, slot, 2);
-                    results = Vec.set(results, slot, value);
-                    if slot == 0 {
-                        root_result = value;
-                    }
-                    let waiter = Vec.get(&waiters, slot);
-                    if waiter >= 0 {
-                        replies = Vec.set(replies, waiter, value);
-                        free = push_free(free, free_count, slot);
-                        free_count = free_count + 1;
-                        if count == Vec.len(&ready) {
-                            ready = ring_grow(ready, head);
-                        }
-                        let at = (head + count) & (Vec.len(&ready) - 1);
-                        ready = Vec.set(ready, at, waiter);
-                        count = count + 1;
+                Result.Ok(FiberStep.Finished(value)) => {
+                    ended = true;
+                    if !Vec.get(&cancelled, slot) {
+                        outcome = Reply.Value(value);
+                    } else {
+                        outcome = Reply.Cancelled;
                     }
                 },
+                Result.Err(_) => {
+                    // The panic unwound the task; the fiber is finished.
+                    ended = true;
+                    outcome = Reply.Panicked;
+                },
+            }
+            if ended {
+                states = Vec.set(states, slot, 2);
+                outcomes = Vec.set(outcomes, slot, outcome);
+                if slot == 0 {
+                    root_result = value_of(outcome);
+                }
+                let waiter = Vec.get(&waiters, slot);
+                if waiter >= 0 {
+                    replies = Vec.set(replies, waiter, outcome);
+                    free = push_free(free, free_count, slot);
+                    free_count = free_count + 1;
+                    if count == Vec.len(&ready) {
+                        ready = ring_grow(ready, head);
+                    }
+                    let at = (head + count) & (Vec.len(&ready) - 1);
+                    ready = Vec.set(ready, at, waiter);
+                    count = count + 1;
+                } else if panicked(outcome) {
+                    unjoined_panics = unjoined_panics + 1;
+                }
             }
         }
+    }
+    if unjoined_panics > 0 {
+        panic();
     }
     root_result
 }

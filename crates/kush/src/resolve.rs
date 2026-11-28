@@ -444,6 +444,8 @@ pub(crate) const BUILTIN_NAMES: &[&str] = &[
     "Fiber.new",
     "Fiber.start",
     "Fiber.resume",
+    "Fiber.try_start",
+    "Fiber.try_resume",
     "Task",
     "Task.scope",
     "Task.catch",

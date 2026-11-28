@@ -5583,7 +5583,7 @@ impl<'a> Types<'a> {
         ) else {
             return Err(Diagnostic::new(
                 span,
-                "Task.catch returns std.result.Result<T, std.task.Panic>: use std.task.Panic and std.result.Result",
+                "Task.catch, Fiber.try_start and Fiber.try_resume return std.result.Result<T, std.task.Panic>: use std.task.Panic and std.result.Result",
             ));
         };
         let panic = Type::Enum(self.instantiate(panic, vec![], vec![], vec![], span)?);

@@ -1891,6 +1891,9 @@ fn lower(
         resume: module
             .declare_function("kush_fiber_step", Linkage::Import, &fiber_resume_sig)
             .map_err(error)?,
+        try_step: module
+            .declare_function("kush_fiber_try_step", Linkage::Import, &fiber_resume_sig)
+            .map_err(error)?,
         request: module
             .declare_function("kush_fiber_request", Linkage::Import, &fiber_unary_sig)
             .map_err(error)?,
@@ -3922,6 +3925,8 @@ fn synthesize_drops(
 struct FiberFuncs {
     new: FuncId,
     resume: FuncId,
+    /// `kush_fiber_try_step`, for `Fiber.try_start`/`Fiber.try_resume`.
+    try_step: FuncId,
     request: FuncId,
     result: FuncId,
 }
@@ -4293,6 +4298,7 @@ const FAILING_RUNTIME: &[&str] = &[
     // A panic that unwound a fiber is raised again in its resumer, and a
     // fiber started twice or resumed before it started panics.
     "kush_fiber_step",
+    "kush_fiber_try_step",
     "kush_print_i64",
     "kush_print_u64",
     "kush_print_f64",
@@ -7475,8 +7481,10 @@ impl<E: Emit> Generator<'_, E> {
                     .declare_func(self.module, self.fiber_handlers[&handler]);
                 vec![self.builder.func_addr(I64, code)]
             }
-            ex::FiberOp::Start { step } => self.fiber_step(words[0][0], None, step),
-            ex::FiberOp::Resume { step } => self.fiber_step(words[0][0], Some(&words[1]), step),
+            ex::FiberOp::Start { step, caught } => self.fiber_step(words[0][0], None, step, caught),
+            ex::FiberOp::Resume { step, caught } => {
+                self.fiber_step(words[0][0], Some(&words[1]), step, caught)
+            }
         }
     }
     /// Run the fiber behind `reference` until it suspends or finishes, with
@@ -7488,6 +7496,7 @@ impl<E: Emit> Generator<'_, E> {
         reference: Value,
         reply: Option<&[Value]>,
         step: ex::FiberStepShape,
+        caught: Option<ex::FiberCaughtShape>,
     ) -> Words {
         let handle = self
             .builder
@@ -7502,14 +7511,34 @@ impl<E: Emit> Generator<'_, E> {
             }
             None => self.constant(0),
         };
-        let status = self.runtime_call(self.fibers.resume, &[handle, reply]);
-        let Some(join) = self.join(step.ty) else {
+        // With `caught` (`Fiber.try_*`), status 2 is a panic that unwound the
+        // fiber, returned as `Err(Panic)`.
+        let entry = if caught.is_some() {
+            self.fibers.try_step
+        } else {
+            self.fibers.resume
+        };
+        let status = self.runtime_call(entry, &[handle, reply]);
+        let Some(join) = self.join(caught.map_or(step.ty, |caught| caught.ty)) else {
             unreachable!("FiberStep is a value")
         };
         let performed = self.builder.create_block();
         let finished = self.builder.create_block();
         let done = self.builder.icmp_imm_s(IntCC::NotEqual, status, 0);
-        self.builder.brif(done, finished, &[], performed, &[]);
+        if let Some(caught) = caught {
+            let ended = self.builder.create_block();
+            let panicked = self.builder.create_block();
+            self.builder.brif(done, ended, &[], performed, &[]);
+            self.builder.switch_to_block(ended);
+            let failed = self.builder.icmp_imm_s(IntCC::Equal, status, 2);
+            self.builder.brif(failed, panicked, &[], finished, &[]);
+            self.builder.switch_to_block(panicked);
+            let panic = vec![self.constant(0); self.program.width(caught.panic)];
+            let values = self.encode_variant(caught.ty, caught.err_tag, &panic);
+            self.jump(join, &values);
+        } else {
+            self.builder.brif(done, finished, &[], performed, &[]);
+        }
         for (block, source, width, tag) in [
             (
                 performed,
@@ -7532,7 +7561,10 @@ impl<E: Emit> Generator<'_, E> {
                         .load(I64, ir::MemFlagsData::new(), address, (index * 8) as i32)
                 })
                 .collect::<Vec<_>>();
-            let values = self.encode_variant(step.ty, tag, &payload);
+            let mut values = self.encode_variant(step.ty, tag, &payload);
+            if let Some(caught) = caught {
+                values = self.encode_variant(caught.ty, caught.ok_tag, &values);
+            }
             self.jump(join, &values);
         }
         self.builder.switch_to_block(join);

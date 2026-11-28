@@ -272,6 +272,16 @@ shallow form of T2 with the continuation kept inside an owned value:
   order is rules 2-5 of async.md. A handle is a slot and its generation; a
   joined task's slot is reused, and assigning the new fiber into it drops the
   finished one (its stack is freed). Tests: `tests/std_sched.rs`.
+- STD-SCHED-CANCEL and STD-SCHED-PANIC:
+  - Requests `Cancel(handle)` and `CheckCancel`, and a `Reply` enum
+    (`Value(i64)`, `Cancelled`, `Panicked`).
+  - Each slot records its parent's handle. A cancel marks the target and
+    its unfinished descendants; a task that finishes marked is joined as
+    `Cancelled`.
+  - The loop resumes with `Fiber.try_start`/`Fiber.try_resume`
+    (`kush_fiber_try_step`, status 2 for a panic). A task's panic is its
+    outcome: the joiner's `join` raises it again, and `run` raises the panic
+    of a task nobody joined once no task is ready.
 - What the language lacked on the way, and how this works around it:
   `Vec.pop` is not available (the free list keeps a count), and a body's row
   must match the `Job` row exactly (fiber types are not covariant in the

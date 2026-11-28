@@ -95,7 +95,10 @@ fn sched_yields(rounds: i64) -> i64 ! {io, alloc} {
             sched.yield_now();
             count = count + 1;
         }
-        count + sched.join(other)
+        count + match sched.join(other) {
+            TaskExit.Completed(theirs) => theirs,
+            TaskExit.Cancelled => -1,
+        }
     }))
 }
 
@@ -107,7 +110,10 @@ fn sched_spawn_join(rounds: i64) -> i64 ! {io, alloc} {
         while round < rounds {
             let seed = round;
             let child = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {Sched, io, alloc} { seed * 3 + 1 }));
-            total = total + sched.join(child);
+            total = total + match sched.join(child) {
+                TaskExit.Completed(value) => value,
+                TaskExit.Cancelled => 0,
+            };
             round = round + 1;
         }
         total

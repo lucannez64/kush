@@ -86,6 +86,7 @@ whoever resumed it.
 | `Fiber.new::<Op>(fn() -> T ! {Op, e} { ... })` | `Fiber<A, R, once fn() -> T ! {e}>`, not started | `alloc` |
 | `Fiber.start(&mut f)` | `FiberStep<A, T>` | `e` |
 | `Fiber.resume(&mut f, reply)` | `FiberStep<A, T>`; `reply: R` is the perform's result | `e` |
+| `Fiber.try_start(&mut f)`, `Fiber.try_resume(&mut f, reply)` | `Result<FiberStep<A, T>, Panic>`: a panic in the fiber is `Err`, not raised | `e` |
 
 `std.fiber.FiberStep<A, T>` is `Performed(A)` when the body suspended and
 `Finished(T)` when it returned. The resumer loops over the steps:
@@ -198,6 +199,7 @@ root's result.
 ```kush eval
 use std.sched;
 use std.sched.Sched;
+use std.task.TaskExit;
 
 fn worker(id: i64) -> i64 ! {io, Sched} {
     print_i64(id * 10 + 1);
@@ -210,9 +212,16 @@ fn main() -> Unit ! {io, alloc} {
     let root = sched.run(Fiber.new::<Sched>(fn() -> i64 ! {Sched, io, alloc} {
         let a = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {Sched, io, alloc} { worker(1) }));
         let b = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {Sched, io, alloc} { worker(2) }));
-        sched.join(a) + sched.join(b)
+        result(sched.join(a)) + result(sched.join(b))
     }));
     print_i64(root);
+}
+
+fn result(exit: TaskExit<i64>) -> i64 ! {} {
+    match exit {
+        TaskExit.Completed(value) => value,
+        TaskExit.Cancelled => 0,
+    }
 }
 ```
 
@@ -224,11 +233,20 @@ fn main() -> Unit ! {io, alloc} {
 3
 ```
 
+`join` returns `TaskExit<i64>`. Cancellation works as for `Task`: it is
+cooperative. `sched.cancel(handle)` sets a bit on the task and on the
+unfinished tasks it spawned, and theirs. `yield_now()` and `check_cancel()`
+return the bit, and a task that finishes with it set is joined as
+`Cancelled`. A task's panic ends that task and is raised again in the task
+that joins it. A panic nobody joins is raised by `run` once no task is
+ready, so a `Task.catch` around `run` stops it. The scheduler resumes its
+tasks with `Fiber.try_start` and `Fiber.try_resume`, which return a fiber's
+panic as `Err` instead of raising it.
+
 A handle is joined once, from another task; a bad join panics. A task that
 yields inside a fiber of its own (a generator it runs) cannot reach the
-scheduler: that fiber's body performs only its own operation. Cancellation,
-I/O waits and the panic of a task raised at its join are not in `std.sched`
-yet; the built-in `Task` has them.
+scheduler: that fiber's body performs only its own operation. I/O waits are
+not in `std.sched` yet; the built-in `Task` has them.
 
 ## Threads
 

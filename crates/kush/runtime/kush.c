@@ -4451,9 +4451,10 @@ uint64_t kush_fiber_new(uint64_t wrapper, uint64_t code, uint64_t env, uint64_t 
 }
 /* Switch to the fiber with `reply` until it suspends (0: its request is
    kush_fiber_request) or finishes (1: its result is kush_fiber_result).
-   A panic that unwound the fiber is raised again here. Inlined into
+   A panic that unwound the fiber is raised again here, or with `caught`
+   returned as 2 (the fiber is finished and has no result). Inlined into
    kush_fiber_step, which program code calls for every step. */
-__attribute__((always_inline)) static inline uint64_t kush_fiber_run(uint64_t handle, uint64_t reply) {
+__attribute__((always_inline)) static inline uint64_t kush_fiber_run(uint64_t handle, uint64_t reply, int caught) {
     KushFiber *f = (KushFiber *)(uintptr_t)handle;
     if (__builtin_expect(!kush_initialized, 0)) kush_task_init();
     if (f == NULL || f->thread != &kush_in_thread
@@ -4469,13 +4470,14 @@ __attribute__((always_inline)) static inline uint64_t kush_fiber_run(uint64_t ha
     kush_context_switch(&f->resumer, &f->context);
     if (f->state != KUSH_FIBER_FINISHED) return 0;
     if (f->panicked && !f->discontinued) {
+        if (caught) return 2;
         f->panicked = 0;
         KUSH_FAIL(1);
     }
     return 1;
 }
 uint64_t kush_fiber_resume(uint64_t handle, uint64_t reply) {
-    return kush_fiber_run(handle, reply);
+    return kush_fiber_run(handle, reply, 0);
 }
 /* From inside a fiber: give `request` to the resumer and wait for the
    reply. A discontinued fiber panics here instead, which unwinds it. */
@@ -4509,7 +4511,15 @@ uint64_t kush_fiber_step(uint64_t handle, uint64_t reply) {
     KushFiber *f = (KushFiber *)(uintptr_t)handle;
     if (f == NULL) kush_panic();
     if (f->state != (reply == 0 ? KUSH_FIBER_NEW : KUSH_FIBER_SUSPENDED)) KUSH_FAIL(0);
-    return kush_fiber_run(handle, reply);
+    return kush_fiber_run(handle, reply, 0);
+}
+/* `Fiber.try_start` and `Fiber.try_resume`: as kush_fiber_step, but a
+   panic that unwound the fiber returns 2 instead of being raised. */
+uint64_t kush_fiber_try_step(uint64_t handle, uint64_t reply) {
+    KushFiber *f = (KushFiber *)(uintptr_t)handle;
+    if (f == NULL) kush_panic();
+    if (f->state != (reply == 0 ? KUSH_FIBER_NEW : KUSH_FIBER_SUSPENDED)) KUSH_FAIL(0);
+    return kush_fiber_run(handle, reply, 1);
 }
 uint64_t kush_fiber_request(uint64_t handle) {
     KushFiber *f = (KushFiber *)(uintptr_t)handle;
