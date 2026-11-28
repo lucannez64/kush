@@ -420,6 +420,34 @@ in three steps:
   Kush loop is at least as fast as it on every kernel of benchmarks/tasks,
   which is stricter than T5. That work is STD-SCHED-FAST.
 
+### As built: STD-SCHED-FAST (the Kush loop at the C policy's speed)
+
+What closed the gap, in the order it was found (perf stat on
+benchmarks/tasks):
+
+- `kush_switch_word`, a context switch that hands the other side a word.
+  `kush_sched_switch` ends in a tail call to it, so a task's next request
+  returns straight into the loop: the extra call level had cost one
+  mispredicted return per switch (yield 36 to 31 ns).
+- `kush_sys_epoll_wait` takes up to 64 events in one system call and
+  `kush_sys_epoll_event(i)` reads them, as the C reactor does; the loop had
+  made one call per event and one more to find none (echo 15.7 to 15.0
+  µs).
+- `kush_sched_spawned` returns the child times 2 plus a "more follow" bit,
+  so a spawn costs one call, not two.
+- The yield, spawn and join paths touch only the ring and the join waiters:
+  replies are set in the task by `kush_sched_reply` (only a wait reads
+  one), whether a task finished or was cancelled is the C task's, and the
+  loop keeps one `waits` vector instead of states and shields. That is 6
+  allocations for the loop instead of 9.
+- `kush_sched_switch` and `kush_sched_spawned` are on LLVM's inlinable
+  list; the ring's mask is a local, and its counters wrap.
+
+Result (LLVM / Cranelift, medians of four alternating rounds, Kush loop
+against the C policy): yield 31 / 31-32 against 31-32 / 32-33 ns, spawn and
+join 93 / 110 against 100 / 115 ns, scope join 90 / 88.5 against 90 / 89
+ns, echo 15.23 / 15.62 against 15.24 / 15.45 µs (within the noise).
+
 ## 8. Decisions (user, 2026-11-27)
 
 Each recommendation below was accepted: T1 fibers, T2 shallow resumption

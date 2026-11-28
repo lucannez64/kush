@@ -3109,6 +3109,40 @@ __attribute__((naked, noinline)) static void kush_switch(
 static void kush_context_switch(KushContext *from, KushContext *to) {
     kush_switch(&from->sp, to->sp);
 }
+/* kush_switch that hands `word` (%rdx) to the context it continues, as the
+   result of that context's own kush_switch_word call. A caller can end in
+   a tail call to it, so the switched-to side returns straight to the
+   caller's caller (STD-SCHED-FAST: no return the CPU cannot predict). */
+__attribute__((naked, noinline)) static uint64_t kush_switch_word(
+    __attribute__((unused)) void **from, __attribute__((unused)) void *to,
+    __attribute__((unused)) uint64_t word) {
+    __asm__ volatile(
+        "    pushq %rbp\n"
+        "    pushq %rbx\n"
+        "    pushq %r12\n"
+        "    pushq %r13\n"
+        "    pushq %r14\n"
+        "    pushq %r15\n"
+        "    subq $8, %rsp\n"
+        "    stmxcsr (%rsp)\n"
+        "    fnstcw 4(%rsp)\n"
+        "    movq %rsp, (%rdi)\n"
+        "    movq %rsi, %rsp\n"
+        "    ldmxcsr (%rsp)\n"
+        "    fldcw 4(%rsp)\n"
+        "    addq $8, %rsp\n"
+        "    popq %r15\n"
+        "    popq %r14\n"
+        "    popq %r13\n"
+        "    popq %r12\n"
+        "    popq %rbx\n"
+        "    popq %rbp\n"
+        "    movq %rdx, %rax\n"
+        "    ret\n");
+}
+static inline uint64_t kush_context_switch_word(KushContext *from, KushContext *to, uint64_t word) {
+    return kush_switch_word(&from->sp, to->sp, word);
+}
 /* A context that starts `start` on the stack [stack, stack + size): the
    frame kush_switch pops, returning into `start` with the stack pointer as
    a call would leave it (16-byte aligned plus the return address slot),
@@ -3139,6 +3173,12 @@ static void kush_context_make(KushContext *context, void *stack, size_t size,
     context->uc_stack.ss_size = size;
     context->uc_link = NULL;
     makecontext(context, start, 0);
+}
+static KUSH_TLS uint64_t kush_switch_value;
+static uint64_t kush_context_switch_word(KushContext *from, KushContext *to, uint64_t word) {
+    kush_switch_value = word;
+    kush_context_switch(from, to);
+    return kush_switch_value;
 }
 #endif
 /* These tables are emitted by native/staging.rs. Graph bytes never supply
@@ -3933,24 +3973,29 @@ void kush_sched_install(uint64_t loop) {
    scheduler with `word`; its reply. */
 static uint64_t kush_task_ask(int kind, uint64_t slot) {
     KushTask *t = kush_current;
-    kush_ask_word = (slot << 4) | (t->spawned_first != NULL ? 8u : 0u) | (uint64_t)kind;
-    kush_context_switch(&t->context, &kush_scheduler_context);
+    uint64_t word = (slot << 4) | (t->spawned_first != NULL ? 8u : 0u) | (uint64_t)kind;
+    /* The scheduler's first run reads it here; later ones get it from the
+       switch. */
+    kush_ask_word = word;
+    if (t->state == KUSH_RUNNING) t->state = KUSH_BLOCKED;
+    (void)kush_context_switch_word(&t->context, &kush_scheduler_context, word);
     return t->reply;
 }
 /* The scheduler's side of the protocol: std.sched's loop calls these as
    foreign functions (std.sched `tasks` section); kush_policy_loop calls them
    too. A slot is one the scheduler was told about, so none is checked. */
-/* Run task `slot` with `reply` until its next request, which this returns. */
-int64_t kush_sched_switch(int64_t slot, int64_t reply) {
+/* Run task `slot` until its next request, which this returns. It reads the
+   reply kush_sched_reply gave it, if its request has one (a WAIT). */
+int64_t kush_sched_switch(int64_t slot) {
     KushTask *t = kush_tasks[slot];
-    t->reply = (uint64_t)reply;
     t->state = KUSH_RUNNING;
     kush_current = t;
-    kush_context_switch(&kush_scheduler_context, &t->context);
-    if (t->state == KUSH_RUNNING) t->state = KUSH_BLOCKED;
-    return (int64_t)kush_ask_word;
+    /* A tail call: the task's next request returns from here directly. */
+    return (int64_t)kush_context_switch_word(&kush_scheduler_context, &t->context, 0);
 }
-/* The next task `slot` spawned since its last request (-1 for none). */
+/* The next task `slot` spawned since its last request, times 2, plus 1 when
+   more follow; -1 for none. One call per child, none to learn the list
+   ended. */
 int64_t kush_sched_spawned(int64_t slot) {
     KushTask *t = kush_tasks[slot];
     KushTask *child = t->spawned_first;
@@ -3958,7 +4003,7 @@ int64_t kush_sched_spawned(int64_t slot) {
     t->spawned_first = child->spawned_next;
     if (t->spawned_first == NULL) t->spawned_last = NULL;
     child->spawned_next = NULL;
-    return (int64_t)child->id;
+    return (int64_t)child->id * 2 + (t->spawned_first != NULL);
 }
 /* The unjoined child of `parent` that follows `after` (-1: the first), in
    the order cancellation visits them: by scope, then by spawn; -1 at the
@@ -3977,6 +4022,10 @@ int64_t kush_sched_child(int64_t parent, int64_t after) {
 }
 /* Mark task `slot` cancelled: `Task.yield` and `Task.check_cancel` see it. */
 void kush_sched_mark_cancelled(int64_t slot) { kush_tasks[slot]->cancelled = 1; }
+int64_t kush_sched_cancelled(int64_t slot) { return kush_tasks[slot]->cancelled != 0; }
+int64_t kush_sched_finished(int64_t slot) { return kush_tasks[slot]->state == KUSH_FINISHED; }
+/* The reply task `slot` reads when it next runs. */
+void kush_sched_reply(int64_t slot, int64_t reply) { kush_tasks[slot]->reply = (uint64_t)reply; }
 /* A WAIT request's descriptor (-1 for none), events and timeout. */
 int64_t kush_sched_wait_fd(int64_t slot) { return kush_tasks[slot]->wait_target; }
 int64_t kush_sched_wait_events(int64_t slot) { return kush_tasks[slot]->wait_events; }
@@ -4019,12 +4068,13 @@ static void kush_policy_loop(void) {
     uint64_t word = kush_ask_word;
     for (;;) {
         KushTask *t = kush_tasks[slot];
-        if (word & 8)
-            for (int64_t child; (child = kush_sched_spawned((int64_t)slot)) >= 0;)
-                kush_ready_push(kush_tasks[child]);
-        /* A task that goes on at once, with its reply. */
+        for (int64_t more = (word & 8) != 0; more;) {
+            int64_t next = kush_sched_spawned((int64_t)slot);
+            kush_ready_push(kush_tasks[next >> 1]);
+            more = next & 1;
+        }
+        /* A task that goes on at once. */
         int64_t next = -1;
-        uint64_t reply = 0;
         KushTask *target = kush_tasks[word >> 4];
         switch (word & 7) {
         case KUSH_ASK_YIELD:
@@ -4043,7 +4093,7 @@ static void kush_policy_loop(void) {
             int code = t->cancelled && !t->wait_shielded ? ECANCELED : kush_policy_wait(t);
             if (code != 0) {
                 next = (int64_t)slot;
-                reply = (uint64_t)-(int64_t)code;
+                t->reply = (uint64_t)-(int64_t)code;
             }
             break;
         }
@@ -4069,10 +4119,9 @@ static void kush_policy_loop(void) {
             KushTask *ready = kush_task_lookup(kush_ready_pop());
             if (ready == NULL || ready->state == KUSH_FINISHED) continue;
             next = (int64_t)ready->id;
-            reply = ready->reply;
         }
         slot = (uint64_t)next;
-        word = (uint64_t)kush_sched_switch((int64_t)slot, (int64_t)reply);
+        word = (uint64_t)kush_sched_switch((int64_t)slot);
     }
 }
 static void kush_scheduler(void) {
@@ -4322,15 +4371,27 @@ int64_t kush_sys_epoll_add(int64_t ep, int64_t fd, int64_t events, int64_t data)
 int64_t kush_sys_epoll_del(int64_t ep, int64_t fd) {
     return epoll_ctl((int)ep, EPOLL_CTL_DEL, (int)fd, NULL) != 0 ? errno : 0;
 }
-/* Wait up to `timeout_ms` (-1 forever) for one event: its tag times 256
-   plus the events (poll(2) bits: 1 in, 4 out, 8 error, 16 hang-up), or -1
-   when none came. */
+/* Wait up to `timeout_ms` (-1 forever) for events: how many came (0 to
+   64), each read with kush_sys_epoll_event until the next wait. One system
+   call takes them all, as the C reactor's does (STD-SCHED-FAST). */
+static KUSH_TLS struct epoll_event kush_sys_events[64];
+static KUSH_TLS int kush_sys_event_count = 0;
 int64_t kush_sys_epoll_wait(int64_t ep, int64_t timeout_ms, int64_t *out) {
     if (timeout_ms < -1 || timeout_ms > INT32_MAX) return EINVAL;
-    struct epoll_event event;
-    int count = epoll_wait((int)ep, &event, 1, (int)timeout_ms);
+    kush_sys_event_count = 0;
+    int count = epoll_wait((int)ep, kush_sys_events, 64, (int)timeout_ms);
     if (count < 0) return errno;
-    *out = count == 0 ? -1 : (int64_t)(event.data.u64 << 8) | (int64_t)(event.events & 0x1f);
+    kush_sys_event_count = count;
+    *out = count;
+    return 0;
+}
+/* Event `index` of the last kush_sys_epoll_wait: its tag times 256 plus
+   the events (poll(2) bits: 1 in, 4 out, 8 error, 16 hang-up). EINVAL out
+   of range. */
+int64_t kush_sys_epoll_event(int64_t index, int64_t *out) {
+    if (index < 0 || index >= kush_sys_event_count) return EINVAL;
+    struct epoll_event *event = &kush_sys_events[index];
+    *out = (int64_t)(event->data.u64 << 8) | (int64_t)(event->events & 0x1f);
     return 0;
 }
 /* PANIC-UNWIND-USE: whether a panic now unwinds instead of aborting. A

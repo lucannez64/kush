@@ -179,6 +179,9 @@ pub(crate) struct FileTable {
     /// Epoll sets from `kush_sys_epoll_create`: their registrations in the
     /// order they were added.
     pub(crate) epolls: BTreeMap<i64, Vec<EvalWatch>>,
+    /// The events the last `kush_sys_epoll_wait` took, for
+    /// `kush_sys_epoll_event`.
+    pub(crate) epoll_events: Vec<i64>,
     pub(crate) next: i64,
 }
 /// One registration of an evaluator epoll set.
@@ -331,9 +334,11 @@ impl FileTable {
 }
 /// `kush_sys_epoll_wait` in the evaluator (STD-SYS-EPOLL): poll each armed
 /// registration in order without waiting, then again every millisecond
-/// until `timeout` (-1 forever). The first ready one is disarmed and
-/// reported as its tag times 256 plus its events; -1 when none was.
+/// until `timeout` (-1 forever). Every one ready in the first round that
+/// finds any (at most 64) is disarmed and kept for `kush_sys_epoll_event`,
+/// as its tag times 256 plus its events; the count is the result.
 fn eval_epoll_wait(files: &Mutex<FileTable>, ep: i64, timeout: i64) -> (i64, i64) {
+    files.lock().unwrap().epoll_events.clear();
     if !(-1..=i64::from(i32::MAX)).contains(&timeout) {
         return (22, 0);
     }
@@ -350,7 +355,11 @@ fn eval_epoll_wait(files: &Mutex<FileTable>, ep: i64, timeout: i64) -> (i64, i64
                 .map(|watch| (watch.fd, table.original(watch.fd), watch.events, watch.tag))
                 .collect::<Vec<_>>()
         };
+        let mut ready = Vec::new();
         for (fd, original, events, tag) in watches {
+            if ready.len() == 64 {
+                break;
+            }
             let happened = match eval_poll(files, original, events, 0) {
                 (0, happened) => happened,
                 // The original was closed under the copy: an error event,
@@ -358,7 +367,12 @@ fn eval_epoll_wait(files: &Mutex<FileTable>, ep: i64, timeout: i64) -> (i64, i64
                 _ => 8,
             };
             if happened != 0 {
-                let mut table = files.lock().unwrap();
+                ready.push((fd, tag * 256 + (happened & 0x1f)));
+            }
+        }
+        if !ready.is_empty() {
+            let mut table = files.lock().unwrap();
+            for &(fd, _) in &ready {
                 if let Some(watch) = table
                     .epolls
                     .get_mut(&ep)
@@ -366,12 +380,13 @@ fn eval_epoll_wait(files: &Mutex<FileTable>, ep: i64, timeout: i64) -> (i64, i64
                 {
                     watch.armed = false;
                 }
-                return (0, tag * 256 + (happened & 0x1f));
             }
+            table.epoll_events = ready.iter().map(|&(_, event)| event).collect();
+            return (0, ready.len() as i64);
         }
         let now = Instant::now();
         if deadline.is_some_and(|deadline| now >= deadline) {
-            return (0, -1);
+            return (0, 0);
         }
         let step = Duration::from_millis(1);
         thread::sleep(deadline.map_or(step, |deadline| step.min(deadline - now)));
@@ -1016,6 +1031,17 @@ pub(crate) fn sys_call(
             }
         }
         "kush_sys_epoll_wait" => eval_epoll_wait(&system.files, args.scalar(0), args.scalar(1)),
+        "kush_sys_epoll_event" => {
+            let index = args.scalar(0);
+            let table = system.files.lock().unwrap();
+            match usize::try_from(index)
+                .ok()
+                .and_then(|index| table.epoll_events.get(index))
+            {
+                Some(&event) => (0, event),
+                None => (22, 0),
+            }
+        }
         "kush_sys_connect_start" => {
             let (list, index) = (args.scalar(0), args.scalar(1));
             let address = system

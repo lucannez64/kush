@@ -206,7 +206,10 @@ pub foreign "kush_sys_epoll_create" fn epoll_create() -> Result<i64, i64> ! {io}
 /// removed with `epoll_del`. EEXIST (17) when `fd` is registered already.
 pub foreign "kush_sys_epoll_add" fn epoll_add(ep: i64, fd: i64, events: i64, data: i64) -> Result<Unit, i64> ! {io};
 pub foreign "kush_sys_epoll_del" fn epoll_del(ep: i64, fd: i64) -> Result<Unit, i64> ! {io};
-/// Wait up to `timeout_ms` (-1 forever) for one event: its tag times 256
-/// plus the events that happened (POLLIN, POLLOUT, 8 error, 16 hang-up), or
-/// -1 when none came.
+/// Wait up to `timeout_ms` (-1 forever) for events: how many came (0 to
+/// 64). Read each with `epoll_event` before the next wait.
 pub foreign "kush_sys_epoll_wait" fn epoll_wait(ep: i64, timeout_ms: i64) -> Result<i64, i64> ! {io};
+/// Event `index` of the last `epoll_wait`: its tag times 256 plus the
+/// events that happened (POLLIN, POLLOUT, 8 error, 16 hang-up). EINVAL (22)
+/// out of range.
+pub foreign "kush_sys_epoll_event" fn epoll_event(index: i64) -> Result<i64, i64> ! {io};

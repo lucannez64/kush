@@ -187,7 +187,7 @@ pub(super) struct RuntimeSplit {
 
 /// Runtime functions whose bodies LLVM may inline into program code: reads,
 /// in-place writes and bookkeeping that never allocate, free or grow.
-pub(super) const INLINABLE: [&str; 25] = [
+pub(super) const INLINABLE: [&str; 27] = [
     "kush_fiber_request",
     "kush_fiber_result",
     "kush_vec_len",
@@ -213,6 +213,8 @@ pub(super) const INLINABLE: [&str; 25] = [
     "kush_int_exact_in_float",
     "kush_handler_depth",
     "kush_note_reuse",
+    "kush_sched_switch",
+    "kush_sched_spawned",
 ];
 
 /// Rewrite the linkage of each top-level definition of the runtime module.

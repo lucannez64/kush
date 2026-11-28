@@ -316,37 +316,39 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
                     timeout = 60000;
                 }
             }
-            // Every event that is there, the first after up to `timeout`.
-            let mut polling = true;
-            while polling {
-                match sys.epoll_wait(ep, timeout) {
-                    Result.Ok(event) => {
-                        let task = event >> 8;
-                        if event < 0 {
-                            polling = false;
-                        } else if task < Vec.len(&states)
-                            && Vec.get(&states, task) >= 3
-                            && Vec.get(&wait_fds, task) >= 0
-                        {
-                            end_wait(ep, Vec.get(&wait_fds, task));
-                            wait_fds = Vec.set(wait_fds, task, -1);
-                            deadlines = Vec.set(deadlines, task, -1);
-                            states = Vec.set(states, task, 1);
-                            replies = Vec.set(replies, task, Reply.Value(event & 31));
-                            ready = ring_push(ready, head, count, task);
-                            count = count + 1;
-                            waiting = waiting - 1;
-                        }
-                    },
-                    Result.Err(code) => {
-                        // Interrupted: the loop checks again.
-                        if code != sys.EINTR() {
-                            panic();
-                        }
-                        polling = false;
-                    },
+            // The events there are, after up to `timeout`.
+            let mut taken = 0;
+            match sys.epoll_wait(ep, timeout) {
+                Result.Ok(found) => { taken = found; },
+                Result.Err(code) => {
+                    // Interrupted: the loop checks again.
+                    if code != sys.EINTR() {
+                        panic();
+                    }
+                },
+            }
+            let mut index = 0;
+            while index < taken {
+                let event = match sys.epoll_event(index) {
+                    Result.Ok(event) => event,
+                    Result.Err(_) => -1,
+                };
+                let task = event >> 8;
+                if event >= 0
+                    && task < Vec.len(&states)
+                    && Vec.get(&states, task) >= 3
+                    && Vec.get(&wait_fds, task) >= 0
+                {
+                    end_wait(ep, Vec.get(&wait_fds, task));
+                    wait_fds = Vec.set(wait_fds, task, -1);
+                    deadlines = Vec.set(deadlines, task, -1);
+                    states = Vec.set(states, task, 1);
+                    replies = Vec.set(replies, task, Reply.Value(event & 31));
+                    ready = ring_push(ready, head, count, task);
+                    count = count + 1;
+                    waiting = waiting - 1;
                 }
-                timeout = 0;
+                index = index + 1;
             }
             // The expired deadlines, nearest first.
             let now = now_ms();
@@ -605,9 +607,12 @@ fn push_free(free: Vec<i64>, count: i64, slot: i64) -> Vec<i64> ! {alloc} {
 // scheduler, with the rules of kush_policy_loop: the program installs it at
 // its start, and the runtime runs it on each thread's scheduler stack.
 
-foreign "kush_sched_switch" fn task_switch(slot: i64, reply: i64) -> i64 ! {io};
+foreign "kush_sched_switch" fn task_switch(slot: i64) -> i64 ! {io};
+foreign "kush_sched_reply" fn task_reply(slot: i64, reply: i64) -> Unit ! {io};
 foreign "kush_sched_spawned" fn task_spawned(slot: i64) -> i64 ! {io};
 foreign "kush_sched_child" fn task_child(parent: i64, after: i64) -> i64 ! {io};
+foreign "kush_sched_finished" fn task_finished(slot: i64) -> i64 ! {io};
+foreign "kush_sched_cancelled" fn task_cancelled(slot: i64) -> i64 ! {io};
 foreign "kush_sched_mark_cancelled" fn task_mark_cancelled(slot: i64) -> Unit ! {io};
 foreign "kush_sched_wait_fd" fn task_wait_fd(slot: i64) -> i64 ! {io};
 foreign "kush_sched_wait_events" fn task_wait_events(slot: i64) -> i64 ! {io};
@@ -616,30 +621,30 @@ foreign "kush_sched_wait_timeout" fn task_wait_timeout(slot: i64) -> i64 ! {io};
 /// Run the tasks of this thread, starting with request `word` of task
 /// `first`, until the root's end asks to exit.
 fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
-    // Per slot: 0 unused, 1 ready or running, 2 in a join, 3 waiting, 4
-    // finished. The rest as in `run`; `sequences` orders the waits as the
-    // C reactor's list does (the newest first).
-    let mut states: Vec<i64> = Vec.with_capacity(64);
+    // Per slot: the task joining it (-1 for none); whether it waits in
+    // `wait` (0 no, 1 yes, 2 shielded) with its descriptor copy and
+    // deadline; `sequences` orders the waits as the C reactor's list does
+    // (the newest first). The rest is the C task's: whether it finished or
+    // was cancelled, and the reply it reads (STD-SCHED-FAST: the paths of
+    // yield, spawn and join touch only the ring and the waiters).
     let mut waiters: Vec<i64> = Vec.with_capacity(64);
-    let mut replies: Vec<i64> = Vec.with_capacity(64);
-    let mut cancelled: Vec<Bool> = Vec.with_capacity(64);
-    let mut shielded: Vec<Bool> = Vec.with_capacity(64);
+    let mut waits: Vec<i64> = Vec.with_capacity(64);
     let mut wait_fds: Vec<i64> = Vec.with_capacity(64);
     let mut deadlines: Vec<i64> = Vec.with_capacity(64);
     let mut sequences: Vec<i64> = Vec.with_capacity(64);
     let mut known = 0;
     while known <= first {
-        states = Vec.push(states, 1);
         waiters = Vec.push(waiters, -1);
-        replies = Vec.push(replies, 0);
-        cancelled = Vec.push(cancelled, false);
-        shielded = Vec.push(shielded, false);
+        waits = Vec.push(waits, 0);
         wait_fds = Vec.push(wait_fds, -1);
         deadlines = Vec.push(deadlines, -1);
         sequences = Vec.push(sequences, 0);
         known = known + 1;
     }
     let mut ready = ring_new();
+    // The ring's size minus one, kept here so a push or a pop reads no
+    // length (it changes only when the ring grows).
+    let mut mask = Vec.len(&ready) - 1;
     let mut head = 0;
     let mut count = 0;
     let mut waiting = 0;
@@ -650,54 +655,44 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
     let mut word = word;
     let mut running = true;
     while running {
-        // The tasks `slot` spawned since its last request, in order.
-        let mut child = if (word & 8) != 0 { task_spawned(slot) } else { -1 };
-        while child >= 0 {
+        // The tasks `slot` spawned since its last request, in order. A
+        // reused slot needs no reset: its waiter is -1 again once its task
+        // finished, and it waits no more.
+        let mut more = (word & 8) != 0;
+        while more {
+            let next = task_spawned(slot);
+            let child = next >> 1;
+            more = (next & 1) != 0;
             while known <= child {
-                states = Vec.push(states, 0);
                 waiters = Vec.push(waiters, -1);
-                replies = Vec.push(replies, 0);
-                cancelled = Vec.push(cancelled, false);
-                shielded = Vec.push(shielded, false);
+                waits = Vec.push(waits, 0);
                 wait_fds = Vec.push(wait_fds, -1);
                 deadlines = Vec.push(deadlines, -1);
                 sequences = Vec.push(sequences, 0);
                 known = known + 1;
             }
-            states = Vec.set(states, child, 1);
-            waiters = Vec.set(waiters, child, -1);
-            replies = Vec.set(replies, child, 0);
-            cancelled = Vec.set(cancelled, child, false);
-            shielded = Vec.set(shielded, child, false);
-            if count == Vec.len(&ready) {
+            if count > mask {
                 ready = ring_grow(ready, head);
+                mask = Vec.len(&ready) - 1;
             }
-            let at = (head + count) & (Vec.len(&ready) - 1);
-            ready = Vec.set(ready, at, child);
-            count = count + 1;
-            child = task_spawned(slot);
+            ready = Vec.set(ready, Int.wrapping_add::<i64>(head, count) & mask, child);
+            count = Int.wrapping_add::<i64>(count, 1);
         }
         let kind = word & 7;
         let target = word >> 4;
-        // A task that goes on at once (-1: the next ready one), and its reply.
+        // A task that goes on at once (-1: the next ready one).
         let mut next = -1;
-        let mut reply = 0;
         if kind == 1 {
             // Yield. Only a wait reads its reply, so none is set here.
-            if count == Vec.len(&ready) {
+            if count > mask {
                 ready = ring_grow(ready, head);
+                mask = Vec.len(&ready) - 1;
             }
-            let at = (head + count) & (Vec.len(&ready) - 1);
-            ready = Vec.set(ready, at, slot);
-            count = count + 1;
+            ready = Vec.set(ready, Int.wrapping_add::<i64>(head, count) & mask, slot);
+            count = Int.wrapping_add::<i64>(count, 1);
         } else if kind == 2 {
-            // Join.
-            if Vec.get(&states, target) == 4 {
-                next = slot;
-            } else {
-                waiters = Vec.set(waiters, target, slot);
-                states = Vec.set(states, slot, 2);
-            }
+            // Join: a task asks only for one that has not finished.
+            waiters = Vec.set(waiters, target, slot);
         } else if kind == 3 {
             // Cancel `target` and its unfinished descendants, depth first
             // in spawn order, as kush_task_request_cancel does.
@@ -707,16 +702,16 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
             while top > 0 {
                 top = top - 1;
                 let task = Vec.get(&pending, top);
-                if Vec.get(&states, task) != 4 {
-                    cancelled = Vec.set(cancelled, task, true);
+                if task_finished(task) == 0 {
                     task_mark_cancelled(task);
-                    if Vec.get(&states, task) == 3 && !Vec.get(&shielded, task) {
+                    if Vec.get(&waits, task) == 1 {
                         end_wait(ep, Vec.get(&wait_fds, task));
                         wait_fds = Vec.set(wait_fds, task, -1);
                         deadlines = Vec.set(deadlines, task, -1);
-                        states = Vec.set(states, task, 1);
-                        replies = Vec.set(replies, task, -sys.ECANCELED());
+                        waits = Vec.set(waits, task, 0);
+                        task_reply(task, -sys.ECANCELED());
                         ready = ring_push(ready, head, count, task);
+                        mask = Vec.len(&ready) - 1;
                         count = count + 1;
                         waiting = waiting - 1;
                     }
@@ -748,9 +743,8 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
             let events = task_wait_events(slot);
             let timeout = task_wait_timeout(slot);
             let shield = (events & sys.WAIT_SHIELD()) != 0;
-            shielded = Vec.set(shielded, slot, shield);
             let mut failed = 0;
-            if Vec.get(&cancelled, slot) && !shield {
+            if !shield && task_cancelled(slot) != 0 {
                 failed = sys.ECANCELED();
             } else if ep < 0 {
                 match sys.epoll_create() {
@@ -778,29 +772,27 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
             }
             if failed != 0 {
                 next = slot;
-                reply = -failed;
+                task_reply(slot, -failed);
             } else {
                 wait_fds = Vec.set(wait_fds, slot, copy);
                 let deadline = if timeout < 0 { -1 } else { now_ms() + timeout };
                 deadlines = Vec.set(deadlines, slot, deadline);
                 sequence = sequence + 1;
                 sequences = Vec.set(sequences, slot, sequence);
-                states = Vec.set(states, slot, 3);
+                waits = Vec.set(waits, slot, if shield { 2 } else { 1 });
                 waiting = waiting + 1;
             }
         } else if kind == 5 {
             // Finished: wake the task joining it.
-            states = Vec.set(states, slot, 4);
             let waiter = Vec.get(&waiters, slot);
             if waiter >= 0 {
                 waiters = Vec.set(waiters, slot, -1);
-                states = Vec.set(states, waiter, 1);
-                if count == Vec.len(&ready) {
+                if count > mask {
                     ready = ring_grow(ready, head);
+                    mask = Vec.len(&ready) - 1;
                 }
-                let at = (head + count) & (Vec.len(&ready) - 1);
-                ready = Vec.set(ready, at, waiter);
-                count = count + 1;
+                ready = Vec.set(ready, Int.wrapping_add::<i64>(head, count) & mask, waiter);
+                count = Int.wrapping_add::<i64>(count, 1);
             }
         } else if kind == 6 {
             // The root's end.
@@ -828,7 +820,7 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                     let mut task = 0;
                     while task < known {
                         let deadline = Vec.get(&deadlines, task);
-                        if Vec.get(&states, task) == 3
+                        if Vec.get(&waits, task) != 0
                             && deadline >= 0
                             && (nearest < 0 || deadline < nearest)
                         {
@@ -842,33 +834,36 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                         timeout = if nearest - now > 60000 { 60000 } else { nearest - now };
                     }
                 }
-                // Up to 64 events, the first after up to `timeout`.
-                let mut polls = 0;
-                while polls < 64 {
-                    polls = polls + 1;
-                    match sys.epoll_wait(ep, timeout) {
-                        Result.Ok(event) => {
-                            let task = event >> 8;
-                            if event < 0 {
-                                polls = 64;
-                            } else if task < known
-                                && Vec.get(&states, task) == 3
-                                && Vec.get(&wait_fds, task) >= 0
-                            {
-                                end_wait(ep, Vec.get(&wait_fds, task));
-                                wait_fds = Vec.set(wait_fds, task, -1);
-                                deadlines = Vec.set(deadlines, task, -1);
-                                states = Vec.set(states, task, 1);
-                                replies = Vec.set(replies, task, event & 31);
-                                ready = ring_push(ready, head, count, task);
-                                count = count + 1;
-                                waiting = waiting - 1;
-                            }
-                        },
-                        // Interrupted: the next turn checks again.
-                        Result.Err(_) => { polls = 64; },
+                // Up to 64 events, after up to `timeout`, in one call as
+                // the C reactor takes them. Interrupted: the next turn
+                // checks again.
+                let taken = match sys.epoll_wait(ep, timeout) {
+                    Result.Ok(found) => found,
+                    Result.Err(_) => 0,
+                };
+                let mut index = 0;
+                while index < taken {
+                    let event = match sys.epoll_event(index) {
+                        Result.Ok(event) => event,
+                        Result.Err(_) => -1,
+                    };
+                    let task = event >> 8;
+                    if event >= 0
+                        && task < known
+                        && Vec.get(&waits, task) != 0
+                        && Vec.get(&wait_fds, task) >= 0
+                    {
+                        end_wait(ep, Vec.get(&wait_fds, task));
+                        wait_fds = Vec.set(wait_fds, task, -1);
+                        deadlines = Vec.set(deadlines, task, -1);
+                        waits = Vec.set(waits, task, 0);
+                        task_reply(task, event & 31);
+                        ready = ring_push(ready, head, count, task);
+                        mask = Vec.len(&ready) - 1;
+                        count = count + 1;
+                        waiting = waiting - 1;
                     }
-                    timeout = 0;
+                    index = index + 1;
                 }
                 // The expired deadlines, the newest wait first.
                 let now = now_ms();
@@ -878,7 +873,7 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                     let mut task = 0;
                     while task < known {
                         let deadline = Vec.get(&deadlines, task);
-                        if Vec.get(&states, task) == 3
+                        if Vec.get(&waits, task) != 0
                             && deadline >= 0
                             && now >= deadline
                             && (found < 0 || Vec.get(&sequences, task) > Vec.get(&sequences, found))
@@ -893,9 +888,10 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                         end_wait(ep, Vec.get(&wait_fds, found));
                         wait_fds = Vec.set(wait_fds, found, -1);
                         deadlines = Vec.set(deadlines, found, -1);
-                        states = Vec.set(states, found, 1);
-                        replies = Vec.set(replies, found, 0);
+                        waits = Vec.set(waits, found, 0);
+                        task_reply(found, 0);
                         ready = ring_push(ready, head, count, found);
+                        mask = Vec.len(&ready) - 1;
                         count = count + 1;
                         waiting = waiting - 1;
                     }
@@ -904,10 +900,9 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
             if count > 0 {
                 // Only ready tasks are queued.
                 let task = Vec.get(&ready, head);
-                head = (head + 1) & (Vec.len(&ready) - 1);
-                count = count - 1;
+                head = Int.wrapping_add::<i64>(head, 1) & mask;
+                count = Int.wrapping_sub::<i64>(count, 1);
                 next = task;
-                reply = Vec.get(&replies, task);
             } else if waiting == 0 {
                 // Every task waits for another: nothing can run again.
                 panic();
@@ -915,7 +910,7 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
         }
         if running {
             slot = next;
-            word = task_switch(slot, reply);
+            word = task_switch(slot);
         }
     }
     if ep >= 0 {
