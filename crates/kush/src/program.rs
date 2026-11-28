@@ -158,6 +158,55 @@ impl ModuleSource for NoModules {
     }
 }
 
+/// TASKS-SWITCH step 2: with `KUSH_TASK_SCHEDULER=std`, a program that
+/// checks and uses tasks is checked again with std.sched loaded, and a
+/// native build runs its tasks with `std.sched.task_loop` instead of the C
+/// runtime's scheduler.
+pub(crate) fn std_task_scheduler() -> bool {
+    std::env::var_os("KUSH_TASK_SCHEDULER").is_some_and(|value| value == "std")
+}
+
+impl Program {
+    /// This program with the std module `path` loaded too, with the std
+    /// modules it imports, though no unit imports it.
+    pub(crate) fn with_std_module(&self, path: &[&str]) -> Result<Program, Diagnostic> {
+        struct NoFiles;
+        impl ModuleSource for NoFiles {
+            fn find(&self, _: &[String]) -> Option<(String, String)> {
+                None
+            }
+        }
+        let mut loader = Loader {
+            sources: self.sources.clone(),
+            units: self.units.clone(),
+            items: self.module.items.clone(),
+            by_path: self
+                .units
+                .iter()
+                .enumerate()
+                .filter(|(_, unit)| !unit.path.is_empty())
+                .map(|(index, unit)| (unit.path.clone(), index))
+                .collect(),
+            modules: &NoFiles,
+            std_override: None,
+        };
+        let path = path
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect::<Vec<_>>();
+        let mut queue = Vec::new();
+        loader.module(&path, Span::default(), &mut queue)?;
+        loader.drain(queue)?;
+        Ok(Program {
+            sources: loader.sources,
+            module: ast::Module {
+                items: loader.items,
+            },
+            units: loader.units,
+        })
+    }
+}
+
 /// Load a root file and its imports from the root file's directory.
 pub fn load_path(path: &Path) -> Result<Program, (Option<SourceMap>, Diagnostic)> {
     let text = fs::read_to_string(path).map_err(|e| {
@@ -294,10 +343,14 @@ impl Loader<'_> {
                 ),
             ));
         }
-        let mut queue = vec![self.push_unit(path.clone(), file, module)];
+        let queue = vec![self.push_unit(path.clone(), file, module)];
         if !path.is_empty() {
             self.by_path.insert(path, 0);
         }
+        self.drain(queue)
+    }
+    /// Load the imports of the queued units, and of the units they load.
+    fn drain(&mut self, mut queue: Vec<usize>) -> Result<(), Diagnostic> {
         while let Some(unit) = queue.pop() {
             let uses = self.items[self.units[unit].items.clone()]
                 .iter()

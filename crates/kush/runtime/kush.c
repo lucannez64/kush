@@ -3368,6 +3368,11 @@ struct KushTask {
     void (*drop)(void *);
     int state, cancelled, joined, completed, preserve;
     KushTask *waiter;
+    /* TASKS-SWITCH: the scheduler's reply to this task's last request, and
+       the tasks it spawned since then (the scheduler takes them, in order,
+       at its next request). */
+    uint64_t reply;
+    KushTask *spawned_first, *spawned_last, *spawned_next;
     /* The parent scope frame that lists this task, and its neighbours in
        that frame's list of unjoined children (in spawn order). */
     KushTask *parent, *previous_sibling, *next_sibling;
@@ -3383,15 +3388,18 @@ struct KushTask {
     size_t stack_total;
     /* WEB-REACTOR: a task parked in kush_sys_wait_ready. wait_fd is its own
        duplicate of the descriptor, registered one-shot with epoll (-1 for a
-       pure timer); wait_deadline is in monotonic ms (-1 for none);
-       wait_result is the events, 0 on timeout, -1 when cancelled. */
+       pure timer); wait_deadline is in monotonic ms (-1 for none). The
+       wait's reply is the events, 0 on timeout, or minus the errno. */
     int waiting_io, wait_fd, wait_shielded;
     /* PANIC-UNWIND-USE: active Task.catch bodies in this task, and whether a
        panic unwound the whole task (its join raises it again). */
     int catch_depth, panicked;
     /* FND-ROWS-PANIC: runtime callbacks in progress where a panic aborts. */
     int nounwind_depth;
-    int64_t wait_deadline, wait_result;
+    int64_t wait_deadline;
+    /* A WAIT request: the descriptor (-1 for none), its events and the
+       timeout in ms (-1 forever). */
+    int64_t wait_target, wait_events, wait_timeout;
     KushTask *wait_previous, *wait_next;
 };
 /* Slot table: kush_task_count slots have ever been used, freed ones are on
@@ -3748,27 +3756,29 @@ static void kush_stack_cache_drain(void) {
         (void)munmap(kush_stack_cache[kush_stack_cached], kush_stack_cache_total[kush_stack_cached]);
     }
 }
-static void kush_ready_push(KushTask *task) {
-    if (kush_ready_count == kush_ready_capacity) {
-        int capacity = kush_ready_capacity == 0 ? 64 : kush_ready_capacity * 2;
-        if (capacity <= kush_ready_capacity) kush_panic();
-        uint64_t *ready = (uint64_t *)malloc((size_t)capacity * sizeof(uint64_t));
-        if (ready == NULL) kush_panic();
-        for (int i = 0; i < kush_ready_count; ++i)
-            ready[i] = kush_ready[(kush_ready_head + i) % kush_ready_capacity];
-        free(kush_ready);
-        kush_ready = ready;
-        kush_ready_capacity = capacity;
-        kush_ready_head = 0;
-        kush_ready_tail = kush_ready_count;
-    }
+/* The ring's capacity is a power of two, so positions wrap with a mask. */
+__attribute__((noinline, cold)) static void kush_ready_grow(void) {
+    int capacity = kush_ready_capacity == 0 ? 64 : kush_ready_capacity * 2;
+    if (capacity <= kush_ready_capacity) kush_panic();
+    uint64_t *ready = (uint64_t *)malloc((size_t)capacity * sizeof(uint64_t));
+    if (ready == NULL) kush_panic();
+    for (int i = 0; i < kush_ready_count; ++i)
+        ready[i] = kush_ready[(kush_ready_head + i) & (kush_ready_capacity - 1)];
+    free(kush_ready);
+    kush_ready = ready;
+    kush_ready_capacity = capacity;
+    kush_ready_head = 0;
+    kush_ready_tail = kush_ready_count;
+}
+static inline void kush_ready_push(KushTask *task) {
+    if (__builtin_expect(kush_ready_count == kush_ready_capacity, 0)) kush_ready_grow();
     kush_ready[kush_ready_tail] = task->handle;
-    kush_ready_tail = (kush_ready_tail + 1) % kush_ready_capacity;
+    kush_ready_tail = (kush_ready_tail + 1) & (kush_ready_capacity - 1);
     ++kush_ready_count;
 }
-static uint64_t kush_ready_pop(void) {
+static inline uint64_t kush_ready_pop(void) {
     uint64_t handle = kush_ready[kush_ready_head];
-    kush_ready_head = (kush_ready_head + 1) % kush_ready_capacity;
+    kush_ready_head = (kush_ready_head + 1) & (kush_ready_capacity - 1);
     --kush_ready_count;
     return handle;
 }
@@ -3850,7 +3860,7 @@ static void kush_reactor_wake(KushTask *t, int64_t result) {
         t->wait_fd = -1;
     }
     t->waiting_io = 0;
-    t->wait_result = result;
+    t->reply = (uint64_t)result;
     t->state = KUSH_READY;
     kush_ready_push(t);
 }
@@ -3885,28 +3895,200 @@ static void kush_reactor_poll(int block) {
 static void kush_task_request_cancel(KushTask *t) {
     if (t->joined || t->state == KUSH_FINISHED) return;
     t->cancelled = 1;
-    if (t->waiting_io && !t->wait_shielded) kush_reactor_wake(t, -1);
+    if (t->waiting_io && !t->wait_shielded) kush_reactor_wake(t, -ECANCELED);
     for (int depth = 0; depth < t->scope_depth; ++depth)
         for (KushTask *child = t->scope_first[depth]; child != NULL; child = child->next_sibling)
             kush_task_request_cancel(child);
 }
-static void kush_scheduler(void) {
+/* ---- TASKS-SWITCH: the scheduler protocol (docs/tasks-on-handlers.md) ----
+   Task code keeps the mechanism (stacks, results, scopes, handlers, catch
+   depths) and asks the scheduler, which keeps the policy (the ready queue,
+   join waiters, cancellation, the reactor), for everything else with one
+   word: the kind in the low 3 bits and a task slot above. The scheduler
+   answers with one word, the task's `reply`. Spawning does not switch: the
+   new task goes on its parent's spawned list, and the scheduler queues the
+   list, in order, at the parent's next request, which is where a direct
+   push would have put it (nothing else is queued while the parent runs).
+   kush_policy_loop is the policy in C. */
+enum {
+    KUSH_ASK_YIELD = 1,  /* queue me behind the ready tasks */
+    KUSH_ASK_JOIN = 2,   /* wake me when task `slot` finishes */
+    KUSH_ASK_CANCEL = 3, /* cancel task `slot` and its descendants */
+    KUSH_ASK_WAIT = 4,   /* wait for my wait_fd/wait_events/wait_timeout */
+    KUSH_ASK_FINISH = 5, /* I finished; never resumed */
+    KUSH_ASK_EXIT = 6,   /* the root's end: free the policy's state, return */
+};
+static KUSH_TLS uint64_t kush_ask_word;
+/* Whether this thread's scheduler stack has run (it then has state to free). */
+static KUSH_TLS int kush_scheduler_started = 0;
+/* std.sched's policy loop, `(slot, word) -> Unit`, when the program installs
+   it (TASKS-SWITCH step 2); the C policy otherwise. Set once, before any
+   thread starts. */
+static void (*kush_sched_policy)(int64_t, int64_t) = NULL;
+void kush_sched_install(uint64_t loop) {
+    kush_sched_policy = (void (*)(int64_t, int64_t))(uintptr_t)loop;
+}
+/* From a task (any of its stacks, nested fibers included): switch to the
+   scheduler with `word`; its reply. */
+static uint64_t kush_task_ask(int kind, uint64_t slot) {
+    KushTask *t = kush_current;
+    kush_ask_word = (slot << 3) | (uint64_t)kind;
+    kush_context_switch(&t->context, &kush_scheduler_context);
+    return t->reply;
+}
+/* The scheduler's side of the protocol: std.sched's loop calls these as
+   foreign functions (std.sched `tasks` section); kush_policy_loop calls them
+   too. A slot is one the scheduler was told about, so none is checked. */
+/* Run task `slot` with `reply` until its next request, which this returns. */
+int64_t kush_sched_switch(int64_t slot, int64_t reply) {
+    KushTask *t = kush_tasks[slot];
+    t->reply = (uint64_t)reply;
+    t->state = KUSH_RUNNING;
+    kush_current = t;
+    kush_context_switch(&kush_scheduler_context, &t->context);
+    if (t->state == KUSH_RUNNING) t->state = KUSH_BLOCKED;
+    return (int64_t)kush_ask_word;
+}
+/* The next task `slot` spawned since its last request (-1 for none). */
+int64_t kush_sched_spawned(int64_t slot) {
+    KushTask *t = kush_tasks[slot];
+    KushTask *child = t->spawned_first;
+    if (child == NULL) return -1;
+    t->spawned_first = child->spawned_next;
+    if (t->spawned_first == NULL) t->spawned_last = NULL;
+    child->spawned_next = NULL;
+    return (int64_t)child->id;
+}
+/* The unjoined child of `parent` that follows `after` (-1: the first), in
+   the order cancellation visits them: by scope, then by spawn; -1 at the
+   end. */
+int64_t kush_sched_child(int64_t parent, int64_t after) {
+    KushTask *p = kush_tasks[parent];
+    int depth = 0;
+    if (after >= 0) {
+        KushTask *c = kush_tasks[after];
+        if (c->next_sibling != NULL) return (int64_t)c->next_sibling->id;
+        depth = c->parent_depth + 1;
+    }
+    for (; depth < p->scope_depth; ++depth)
+        if (p->scope_first[depth] != NULL) return (int64_t)p->scope_first[depth]->id;
+    return -1;
+}
+/* Mark task `slot` cancelled: `Task.yield` and `Task.check_cancel` see it. */
+void kush_sched_mark_cancelled(int64_t slot) { kush_tasks[slot]->cancelled = 1; }
+/* A WAIT request's descriptor (-1 for none), events and timeout. */
+int64_t kush_sched_wait_fd(int64_t slot) { return kush_tasks[slot]->wait_target; }
+int64_t kush_sched_wait_events(int64_t slot) { return kush_tasks[slot]->wait_events; }
+int64_t kush_sched_wait_timeout(int64_t slot) { return kush_tasks[slot]->wait_timeout; }
+/* Register a WAIT: the task's own duplicate of the descriptor in the epoll
+   set. 0, or the errno. */
+static int kush_policy_wait(KushTask *t) {
+    t->wait_fd = -1;
+    if (t->wait_target >= 0) {
+        if (kush_epoll < 0) {
+            kush_epoll = epoll_create1(EPOLL_CLOEXEC);
+            if (kush_epoll < 0) return errno;
+        }
+        /* A private duplicate, so several tasks can wait on one socket. */
+        int copy = fcntl((int)t->wait_target, F_DUPFD_CLOEXEC, 0);
+        if (copy < 0) return errno;
+        struct epoll_event wanted;
+        memset(&wanted, 0, sizeof(wanted));
+        wanted.events = ((uint32_t)t->wait_events & (EPOLLIN | EPOLLOUT)) | EPOLLONESHOT;
+        wanted.data.u64 = t->handle;
+        if (epoll_ctl(kush_epoll, EPOLL_CTL_ADD, copy, &wanted) != 0) {
+            int code = errno;
+            (void)close(copy);
+            return code;
+        }
+        t->wait_fd = copy;
+    }
+    int64_t now = kush_host_now_ms();
+    t->wait_deadline = t->wait_timeout < 0 ? -1 : (now < 0 ? 0 : now + t->wait_timeout);
+    t->waiting_io = 1;
+    t->wait_previous = NULL;
+    t->wait_next = kush_waiting;
+    if (kush_waiting != NULL) kush_waiting->wait_previous = t;
+    kush_waiting = t;
+    return 0;
+}
+static void kush_policy_loop(void) {
+    /* The request that started the scheduler. */
+    uint64_t slot = kush_current->id;
+    uint64_t word = kush_ask_word;
     for (;;) {
-        if (kush_waiting != NULL && (kush_ready_count == 0 || ++kush_reactor_turns % 64 == 0))
-            kush_reactor_poll(kush_ready_count == 0);
-        if (kush_ready_count == 0) {
-            if (kush_waiting != NULL) continue;
+        KushTask *t = kush_tasks[slot];
+        for (int64_t child; (child = kush_sched_spawned((int64_t)slot)) >= 0;)
+            kush_ready_push(kush_tasks[child]);
+        /* A task that goes on at once, with its reply. */
+        int64_t next = -1;
+        uint64_t reply = 0;
+        KushTask *target = kush_tasks[word >> 3];
+        switch (word & 7) {
+        case KUSH_ASK_YIELD:
+            t->state = KUSH_READY;
+            kush_ready_push(t);
+            break;
+        case KUSH_ASK_JOIN:
+            if (target->state == KUSH_FINISHED) next = (int64_t)slot;
+            else target->waiter = t;
+            break;
+        case KUSH_ASK_CANCEL:
+            if (!target->joined && target->state != KUSH_FINISHED) kush_task_request_cancel(target);
+            next = (int64_t)slot;
+            break;
+        case KUSH_ASK_WAIT: {
+            int code = t->cancelled && !t->wait_shielded ? ECANCELED : kush_policy_wait(t);
+            if (code != 0) {
+                next = (int64_t)slot;
+                reply = (uint64_t)-(int64_t)code;
+            }
+            break;
+        }
+        case KUSH_ASK_FINISH:
+            if (t->waiter != NULL) {
+                t->waiter->state = KUSH_READY;
+                kush_ready_push(t->waiter);
+                t->waiter = NULL;
+            }
+            break;
+        case KUSH_ASK_EXIT:
+            return;
+        default:
             kush_panic();
         }
-        KushTask *t = kush_task_lookup(kush_ready_pop());
-        if (t == NULL || t->state == KUSH_FINISHED) continue;
-        t->state = KUSH_RUNNING;
-        kush_current = t;
-        kush_context_switch(&kush_scheduler_context, &t->context);
+        while (next < 0) {
+            if (kush_waiting != NULL && (kush_ready_count == 0 || ++kush_reactor_turns % 64 == 0))
+                kush_reactor_poll(kush_ready_count == 0);
+            if (kush_ready_count == 0) {
+                if (kush_waiting != NULL) continue;
+                kush_panic();
+            }
+            KushTask *ready = kush_task_lookup(kush_ready_pop());
+            if (ready == NULL || ready->state == KUSH_FINISHED) continue;
+            next = (int64_t)ready->id;
+            reply = ready->reply;
+        }
+        slot = (uint64_t)next;
+        word = (uint64_t)kush_sched_switch((int64_t)slot, (int64_t)reply);
     }
 }
+static void kush_scheduler(void) {
+    kush_scheduler_started = 1;
+    if (kush_sched_policy != NULL) kush_sched_policy((int64_t)kush_current->id, (int64_t)kush_ask_word);
+    else kush_policy_loop();
+    /* EXIT: back to the root, which frees this stack. */
+    KushContext ended;
+    kush_context_switch(&ended, &kush_current->context);
+    abort();
+}
 static void kush_task_entry(void);
-static void kush_task_init(void) {
+__attribute__((noinline, cold)) static void kush_task_start(void);
+/* Start this thread's scheduler on first use. */
+static inline void kush_task_init(void) {
+    if (__builtin_expect(!kush_initialized, 0)) kush_task_start();
+}
+static void kush_task_start(void) {
     if (kush_initialized) return;
     KushTask *root = (KushTask *)(uintptr_t)kush_alloc(sizeof(KushTask));
     memset(root, 0, sizeof(*root));
@@ -3947,8 +4129,11 @@ uint64_t kush_task_spawn(uint64_t wrapper, uint64_t code, uint64_t env,
     kush_context_make(&t->context, stack, KUSH_TASK_STACK, kush_task_entry);
     t->state = KUSH_READY;
     /* A task reaches its handlers through the cells its body captured
-       (FND-HANDLERS-ONE-DELETE, decision D3): no frame is copied. */
-    kush_ready_push(t);
+       (FND-HANDLERS-ONE-DELETE, decision D3): no frame is copied. The
+       scheduler queues it at the parent's next request. */
+    if (kush_current->spawned_last != NULL) kush_current->spawned_last->spawned_next = t;
+    else kush_current->spawned_first = t;
+    kush_current->spawned_last = t;
     int depth = kush_current->scope_depth - 1;
     t->parent = kush_current; t->parent_depth = depth;
     t->previous_sibling = kush_current->scope_last[depth];
@@ -3974,12 +4159,7 @@ static void kush_task_entry(void) {
     }
 #endif
     t->state = KUSH_FINISHED;
-    if (t->waiter != NULL) {
-        t->waiter->state = KUSH_READY;
-        kush_ready_push(t->waiter);
-        t->waiter = NULL;
-    }
-    kush_context_switch(&t->context, &kush_scheduler_context);
+    (void)kush_task_ask(KUSH_ASK_FINISH, t->id);
     abort();
 }
 uint64_t kush_task_join(uint64_t handle, void *out) {
@@ -3987,11 +4167,8 @@ uint64_t kush_task_join(uint64_t handle, void *out) {
     KushTask *t = kush_task_lookup(handle);
     if (t == NULL || t->id == 0 || t->joined || t == kush_current) kush_panic();
     int id = (int)t->id;
-    while (t->state != KUSH_FINISHED) {
-        kush_current->state = KUSH_BLOCKED;
-        t->waiter = kush_current;
-        kush_context_switch(&kush_current->context, &kush_scheduler_context);
-    }
+    if (t->state != KUSH_FINISHED) (void)kush_task_ask(KUSH_ASK_JOIN, t->id);
+    if (t->state != KUSH_FINISHED) kush_panic();
     int completed = t->completed;
     int panicked = t->panicked;
     if (out == NULL && t->preserve && !panicked) kush_panic();
@@ -4016,9 +4193,7 @@ uint64_t kush_task_join(uint64_t handle, void *out) {
 uint64_t kush_task_yield(void) {
     kush_task_init();
     KushTask *t = kush_current;
-    t->state = KUSH_READY;
-    kush_ready_push(t);
-    kush_context_switch(&t->context, &kush_scheduler_context);
+    (void)kush_task_ask(KUSH_ASK_YIELD, t->id);
     return (uint64_t)(t->cancelled != 0);
 }
 uint64_t kush_task_check_cancel(void) {
@@ -4031,7 +4206,7 @@ uint64_t kush_task_cancel(uint64_t *handle) {
     if (value == 0) return 0;
     KushTask *t = kush_task_lookup(value);
     if (t == NULL || t->id == 0) return 0;
-    if (!t->joined && t->state != KUSH_FINISHED) kush_task_request_cancel(t);
+    if (!t->joined && t->state != KUSH_FINISHED) (void)kush_task_ask(KUSH_ASK_CANCEL, t->id);
     return 0;
 }
 uint64_t kush_task_scope_begin(void) {
@@ -4047,7 +4222,8 @@ uint64_t kush_task_cancel_scope(void) {
     int depth = kush_current->scope_depth - 1;
     for (KushTask *child = kush_current->scope_first[depth]; child != NULL;
          child = child->next_sibling) {
-        if (!child->joined && child->state != KUSH_FINISHED) kush_task_request_cancel(child);
+        if (!child->joined && child->state != KUSH_FINISHED)
+            (void)kush_task_ask(KUSH_ASK_CANCEL, child->id);
     }
     return 0;
 }
@@ -4072,6 +4248,11 @@ static void kush_task_finish(void) {
     if (!kush_initialized) return;
     for (int i = 1; i < kush_task_count; ++i) {
         if (kush_tasks[i] != NULL) kush_panic();
+    }
+    /* Let the policy free its state before its stack goes. */
+    if (kush_scheduler_started) {
+        (void)kush_task_ask(KUSH_ASK_EXIT, 0);
+        kush_scheduler_started = 0;
     }
     KushTask *root = kush_tasks[0];
     kush_tasks[0] = NULL;
@@ -4102,40 +4283,13 @@ int64_t kush_sys_wait_ready(int64_t fd, int64_t events, int64_t timeout_ms, int6
     if (timeout_ms < -1 || timeout_ms > INT32_MAX) return EINVAL;
     kush_task_init();
     KushTask *t = kush_current;
-    int shielded = (events & 256) != 0;
-    if (t->cancelled && !shielded) return ECANCELED;
-    t->wait_shielded = shielded;
-    t->wait_fd = -1;
-    if (fd >= 0) {
-        if (kush_epoll < 0) {
-            kush_epoll = epoll_create1(EPOLL_CLOEXEC);
-            if (kush_epoll < 0) return errno;
-        }
-        /* A private duplicate, so several tasks can wait on one socket. */
-        int copy = fcntl((int)fd, F_DUPFD_CLOEXEC, 0);
-        if (copy < 0) return errno;
-        struct epoll_event wanted;
-        memset(&wanted, 0, sizeof(wanted));
-        wanted.events = ((uint32_t)events & (EPOLLIN | EPOLLOUT)) | EPOLLONESHOT;
-        wanted.data.u64 = t->handle;
-        if (epoll_ctl(kush_epoll, EPOLL_CTL_ADD, copy, &wanted) != 0) {
-            int code = errno;
-            (void)close(copy);
-            return code;
-        }
-        t->wait_fd = copy;
-    }
-    int64_t now = kush_host_now_ms();
-    t->wait_deadline = timeout_ms < 0 ? -1 : (now < 0 ? 0 : now + timeout_ms);
-    t->waiting_io = 1;
-    t->wait_previous = NULL;
-    t->wait_next = kush_waiting;
-    if (kush_waiting != NULL) kush_waiting->wait_previous = t;
-    kush_waiting = t;
-    t->state = KUSH_BLOCKED;
-    kush_context_switch(&t->context, &kush_scheduler_context);
-    if (t->wait_result < 0) return ECANCELED;
-    *out = t->wait_result;
+    t->wait_shielded = (events & 256) != 0;
+    t->wait_target = fd < 0 ? -1 : fd;
+    t->wait_events = events;
+    t->wait_timeout = timeout_ms;
+    int64_t result = (int64_t)kush_task_ask(KUSH_ASK_WAIT, t->id);
+    if (result < 0) return -result;
+    *out = result;
     return 0;
 }
 /* STD-SYS-EPOLL: the reactor calls of std.sched, which keeps its waiting

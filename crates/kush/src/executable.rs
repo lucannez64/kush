@@ -1369,6 +1369,10 @@ struct Functions<'a> {
     uses_tasks: bool,
     uses_threads: bool,
     uses_unwinding: bool,
+    /// TASKS-SWITCH: the unit of std.sched when only `KUSH_TASK_SCHEDULER`
+    /// loaded it (no unit imports it). Its fibers do not make the program
+    /// use tasks or unwinding.
+    implicit_sched: Option<usize>,
     /// GPU-SUBSET: declarations marked `#[gpu]`.
     gpu: BTreeSet<BindingId>,
     /// Task body functions whose binding-based linear result must be rejected
@@ -1821,6 +1825,17 @@ fn checked_exports(
 }
 
 pub fn check_program(program: &crate::program::Program) -> Result<Executable> {
+    let executable = check_loaded_program(program)?;
+    // TASKS-SWITCH step 2: tasks on std.sched's scheduler, behind a flag.
+    if crate::program::std_task_scheduler()
+        && executable.uses_tasks
+        && executable.sched_loop.is_none()
+    {
+        return check_loaded_program(&program.with_std_module(&["std", "sched"])?);
+    }
+    Ok(executable)
+}
+fn check_loaded_program(program: &crate::program::Program) -> Result<Executable> {
     if let Some(prepared) = crate::staging::prepare(program)? {
         let (executable, initializers) =
             check_program_unstaged(&prepared.program, &prepared.entries, false, false)?;
@@ -1941,6 +1956,16 @@ fn check_program_pass(
         uses_tasks: false,
         uses_threads: false,
         uses_unwinding: false,
+        implicit_sched: program
+            .units
+            .iter()
+            .position(|unit| unit.path == ["std", "sched"])
+            .filter(|&sched| {
+                !program
+                    .units
+                    .iter()
+                    .any(|unit| unit.imports.values().any(|(target, _)| *target == sched))
+            }),
         gpu: BTreeSet::new(),
         elided_lifetimes: 0,
         traits: BTreeMap::new(),
@@ -2913,10 +2938,26 @@ fn check_program_pass(
             Some((ty, declared.ast.name.clone()))
         })
         .collect();
+    // Only behind the flag: a program may import std.sched for itself.
+    let scheduler = crate::program::std_task_scheduler();
+    let sched_loop = functions.signatures.iter().position(|signature| {
+        let binding = signature.binding;
+        scheduler
+            && resolution
+                .unit_of
+                .get(&binding)
+                .filter(|&&unit| unit != 0)
+                .and_then(|&unit| resolution.units.get(unit))
+                .is_some_and(|path| path.len() == 2 && path[0] == "std" && path[1] == "sched")
+            && functions.declared.get(&binding).is_some_and(|declared| {
+                declared.self_ty.is_none() && declared.ast.name == "task_loop"
+            })
+    });
     let mut executable = Executable {
         stage_templates: functions.stage_templates,
         gpu_functions,
         simd_functions,
+        sched_loop,
         unwind_functions,
         eval_fuel: crate::evaluate::DEFAULT_EVAL_FUEL,
         _grade_algebras: resolution.lowered_algebras.values().cloned().collect(),

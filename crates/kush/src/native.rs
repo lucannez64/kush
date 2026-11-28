@@ -2201,6 +2201,11 @@ fn lower(
         } else {
             std::collections::BTreeSet::new()
         };
+        // TASKS-SWITCH step 2: a program that loaded std.sched's scheduler
+        // of the built-in tasks installs it before anything runs.
+        let scheduler = program
+            .sched_loop
+            .filter(|_| index == entry && program.uses_tasks && !library);
         let builder = module.function_builder(ids[index], &mut context, &mut function_context);
         let mut g = Generator {
             builder,
@@ -2311,6 +2316,17 @@ fn lower(
         let entry = g.builder.create_block();
         g.builder.append_block_params_for_function_params(entry);
         g.builder.switch_to_block(entry);
+        if let Some(scheduler) = scheduler {
+            let mut sig = g.module.make_signature();
+            sig.params.push(AbiParam::new(I64));
+            let install = g
+                .module
+                .declare_function("kush_sched_install", Linkage::Import, &sig)
+                .map_err(error)?;
+            let code = g.builder.declare_func(g.module, ids[scheduler]);
+            let code = g.builder.func_addr(I64, code);
+            g.runtime_void(install, &[code]);
+        }
         if block_installs_handler(&f.body) {
             let handler_base = g.builder.declare_var(I64);
             g.handler_base = Some(handler_base);

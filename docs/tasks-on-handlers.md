@@ -371,6 +371,49 @@ in three steps:
    flag, both paths tested.
 3. D4, then the default switches over.
 
+### As built: TASKS-SWITCH
+
+- Step 1, the protocol (runtime/kush.c, "the scheduler protocol"). The C
+  task runtime is split in two. The task side keeps the mechanism: stacks,
+  result buffers, scope lists, handlers, catch and no-unwind depths. The
+  scheduler keeps the policy: the ready queue, join waiters, cancellation,
+  the reactor. A task asks with one word, the kind in the low 3 bits and a
+  slot above: YIELD, JOIN, CANCEL, WAIT (its descriptor, events and timeout
+  are in the task), FINISH, and EXIT at the root's end. The reply is one
+  word (a wait's events, or minus the errno). A spawn does not switch: the
+  child goes on the parent's spawned list, which the scheduler queues at
+  the parent's next request, where a direct push would have put it.
+  Switching from any stack of the task, nested fibers included, to the
+  scheduler is D3, as before. The C policy is `kush_policy_loop`.
+- What it cost (benchmarks/tasks, LLVM): a yield stays 31 ns, a spawn and
+  join 90 to 98 ns, a scope join 82 to 89 ns, the echo unchanged. Part of
+  the protocol's cost was paid back by wrapping the ready ring with a mask
+  instead of `%`, and by inlining `kush_task_init` and the ring push.
+- Step 2, the policy in Kush. `std.sched.task_loop` follows
+  `kush_policy_loop` request for request: the same queue order,
+  cancellation depth first in spawn order (`kush_sched_child` walks the C
+  scope lists), and expired deadlines woken newest wait first, as the C
+  reactor's list does. It reaches the mechanism through std-only foreign
+  calls (`kush_sched_switch`, `kush_sched_spawned`, ...). With
+  `KUSH_TASK_SCHEDULER=std`, a program that checks and uses tasks is
+  checked again with std.sched loaded (`Program::with_std_module`); fibers
+  in a std.sched nobody imports do not count as the program using tasks.
+  A native program with tasks then calls `kush_sched_install(task_loop)`
+  first thing in `kush_entry`, and the runtime runs that loop on each
+  thread's scheduler stack. EXIT lets it free its vectors, so allocation
+  checks still balance. Instead of D1's fiber wrapper, the task keeps the C
+  result buffer it already had; D2 needs nothing, since no `Fiber.new` is
+  involved.
+- Both paths tested: the suite passes as is, and with
+  `KUSH_TASK_SCHEDULER=std` all but two tests pass. Those two assert exact
+  allocation counts of the C path; the loop's vectors add 9.
+  `std_sched::builtin_tasks_run_on_the_kush_scheduler` runs task programs
+  both ways in the normal suite.
+- The loop is not within T5 yet (LLVM; Cranelift in parentheses): a yield
+  37 ns against 31 (40 against 29), a spawn and join 126 against 90 (183
+  against 90), a scope join 95 against 82, the echo 15.6 against 14.9 µs.
+  Step 3 waits for that.
+
 ## 8. Decisions (user, 2026-11-27)
 
 Each recommendation below was accepted: T1 fibers, T2 shallow resumption

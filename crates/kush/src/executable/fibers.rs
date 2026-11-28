@@ -24,9 +24,12 @@ impl Checker<'_, '_> {
     ) -> Result<Expr> {
         // Fibers live in the task runtime, and a fiber is an unwinding
         // boundary: a panic in it reaches its resumer, and dropping an
-        // unfinished fiber unwinds it.
-        self.functions.uses_tasks = true;
-        self.functions.uses_unwinding = true;
+        // unfinished fiber unwinds it. Not for std.sched loaded only for
+        // its task loop (TASKS-SWITCH), which no program code calls.
+        if self.functions.implicit_sched != Some(self.unit) {
+            self.functions.uses_tasks = true;
+            self.functions.uses_unwinding = true;
+        }
         let value = match name {
             "Fiber.new" => self.fiber_new(explicit, arguments, span)?,
             "Fiber.start" | "Fiber.resume" | "Fiber.try_start" | "Fiber.try_resume" => {

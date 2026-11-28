@@ -417,3 +417,126 @@ fn main() -> Unit ! {{io, alloc, suspend}} {{
         "0\n4\n11\n",
     );
 }
+
+/// Build `source` with `flags` (and `--stats`), with the built-in tasks on
+/// std.sched's `task_loop` when `kush_scheduler`; its output and allocation
+/// count.
+fn built_tasks(source: &str, flags: &[&str], kush_scheduler: bool) -> (String, usize) {
+    let scratch = kush::native::Scratch::new(&std::env::temp_dir()).unwrap();
+    let root = scratch.path();
+    fs::write(root.join("main.kush"), source).unwrap();
+    let mut build = Command::new(env!("CARGO_BIN_EXE_kush"));
+    build
+        .current_dir(root)
+        .args(["build", "main.kush", "-o", "program", "--stats"])
+        .args(flags)
+        .env_remove("KUSH_BACKEND");
+    if kush_scheduler {
+        build.env("KUSH_TASK_SCHEDULER", "std");
+    } else {
+        build.env_remove("KUSH_TASK_SCHEDULER");
+    }
+    let built = build.output().unwrap();
+    assert!(
+        built.status.success(),
+        "{flags:?}: {}\n{source}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = Command::new(root.join("program")).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{flags:?}: {stderr}\n{source}");
+    let stats = stderr
+        .lines()
+        .find(|line| line.starts_with("allocation-stats: "))
+        .unwrap();
+    let count = |name: &str| {
+        stats
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap()
+    };
+    assert_eq!(count("allocations"), count("deallocations"), "{stats}");
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        count("allocations"),
+    )
+}
+
+/// TASKS-SWITCH step 2: the built-in `Task.*` forms on std.sched's
+/// `task_loop` print what they print on the C scheduler, on both backends;
+/// the loop's own vectors show that it ran.
+#[test]
+fn builtin_tasks_run_on_the_kush_scheduler() {
+    let programs = [
+        (
+            "use std.task.TaskExit;
+fn worker(n: i64) -> i64 ! {io, suspend} {
+    print_i64(n * 10 + 1);
+    Task.yield();
+    print_i64(n * 10 + 2);
+    n
+}
+fn main() -> Unit ! {io, alloc, suspend} {
+    Task.scope(fn() -> Unit ! {io, alloc, suspend} {
+        let a: Task<i64> = Task.spawn(fn() -> i64 ! {io, suspend} { worker(1) });
+        let b: Task<i64> = Task.spawn(fn() -> i64 ! {io, suspend} { worker(2) });
+        print_i64(0);
+        match Task.join(a) {
+            TaskExit.Completed(v) => print_i64(v),
+            TaskExit.Cancelled => print_i64(-1),
+        }
+        match Task.join(b) {
+            TaskExit.Completed(v) => print_i64(v),
+            TaskExit.Cancelled => print_i64(-2),
+        }
+    })
+}",
+            "0\n11\n21\n12\n22\n1\n2\n",
+        ),
+        (
+            "use std.result.Result;
+use std.task.TaskExit;
+use std.time;
+fn sleeper(milliseconds: i64, mark: i64) -> i64 ! {io, suspend} {
+    match time.wait_ms(milliseconds) {
+        Result.Ok(_) => mark,
+        Result.Err(code) => -code,
+    }
+}
+fn show(exit: TaskExit<i64>) -> Unit ! {io} {
+    match exit {
+        TaskExit.Completed(value) => print_i64(value),
+        TaskExit.Cancelled => print_i64(-1),
+    }
+}
+fn main() -> Unit ! {io, alloc, suspend} {
+    Task.scope(fn() -> Unit ! {io, alloc, suspend} {
+        let slow = Task.spawn(fn() -> i64 ! {io, suspend} { sleeper(60, 3) });
+        let fast = Task.spawn(fn() -> i64 ! {io, suspend} { sleeper(20, 1) });
+        let forever = Task.spawn(fn() -> i64 ! {io, suspend} { sleeper(60000, 9) });
+        let middle = Task.spawn(fn() -> i64 ! {io, suspend} { sleeper(40, 2) });
+        let _ = Task.yield();
+        Task.cancel(&forever);
+        show(Task.join(fast));
+        show(Task.join(middle));
+        show(Task.join(slow));
+        show(Task.join(forever));
+    });
+}",
+            "1\n2\n3\n-1\n",
+        ),
+    ];
+    for (source, expected) in programs {
+        for flags in native_builds() {
+            let (c_output, c_allocations) = built_tasks(source, &flags, false);
+            assert_eq!(c_output, expected, "C scheduler {flags:?}\n{source}");
+            let (output, allocations) = built_tasks(source, &flags, true);
+            assert_eq!(output, expected, "std.sched {flags:?}\n{source}");
+            assert!(
+                allocations > c_allocations,
+                "{flags:?}: task_loop did not run ({allocations} <= {c_allocations})"
+            );
+        }
+    }
+}

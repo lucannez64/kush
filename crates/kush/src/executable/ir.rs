@@ -322,6 +322,10 @@ pub struct Executable {
     /// backend may replace with vector instructions. The Kush body stays the
     /// specification (and the evaluator's implementation).
     pub(crate) simd_functions: Vec<Option<(String, String)>>,
+    /// TASKS-SWITCH: `std.sched.task_loop`, the scheduler of the built-in
+    /// tasks in Kush, when the program loaded std.sched. A native program
+    /// with tasks installs it at its start (see `program::std_task_scheduler`).
+    pub(crate) sched_loop: Option<usize>,
     /// PANIC-LINEAR-CLEANUP: record layout -> the function run on a live
     /// value of it while a panic unwinds (`#[linear(unwind = f)]`).
     pub(crate) unwind_functions: BTreeMap<usize, usize>,
