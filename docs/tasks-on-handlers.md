@@ -415,7 +415,10 @@ in three steps:
   Bit 3 of a request says whether the task spawned, so the loop asks for
   spawned tasks only then (it was 126 and 183 ns before); a yield sets no
   reply. Listing `kush_sched_switch` for LLVM's runtime inlining did not
-  inline it. Step 3 waits for the budget.
+  inline it.
+- Decision (user, 2026-11-28): the default stays on the C policy until the
+  Kush loop is at least as fast as it on every kernel of benchmarks/tasks,
+  which is stricter than T5. That work is STD-SCHED-FAST.
 
 ## 8. Decisions (user, 2026-11-27)
 
