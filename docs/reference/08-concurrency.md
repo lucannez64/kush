@@ -245,8 +245,49 @@ panic as `Err` instead of raising it.
 
 A handle is joined once, from another task; a bad join panics. A task that
 yields inside a fiber of its own (a generator it runs) cannot reach the
-scheduler: that fiber's body performs only its own operation. I/O waits are
-not in `std.sched` yet; the built-in `Task` has them.
+scheduler: that fiber's body performs only its own operation.
+
+`sched.wait(fd, events, timeout_ms)` parks the task until the descriptor
+has one of `events` (1 readable, 4 writable) or the timeout passes (-1
+forever; fd -1 waits for the timeout alone). It returns the events, or 0 on
+timeout; cancelling the task ends the wait with ECANCELED (125) unless
+`events` has 256 (a shielded wait). `sched.sleep_ms(ms)` waits at least
+`ms`. Each waiting task registers its own copy of the descriptor in an
+epoll set, so several can wait on one. `run` checks the set every 64 turns
+while tasks are ready, and sleeps in epoll_wait until the nearest deadline
+when none is; deadlines that pass together wake in deadline order. The I/O
+calls of `std.net` and `std.time.wait_ms` still suspend through `Task`, so a
+`std.sched` task cannot call them.
+
+```kush eval
+use std.sched;
+use std.sched.Sched;
+
+fn sleeper(id: i64, ms: i64) -> i64 ! {io, Sched} {
+    let _ = sched.sleep_ms(ms);
+    print_i64(id);
+    id
+}
+
+fn main() -> Unit ! {io, alloc} {
+    let total = sched.run(Fiber.new::<Sched>(fn() -> i64 ! {Sched, io, alloc} {
+        let a = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {Sched, io, alloc} { sleeper(1, 40) }));
+        let b = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {Sched, io, alloc} { sleeper(2, 10) }));
+        print_i64(0);
+        let _ = sched.join(a);
+        let _ = sched.join(b);
+        3
+    }));
+    print_i64(total);
+}
+```
+
+```output
+0
+2
+1
+3
+```
 
 ## Threads
 

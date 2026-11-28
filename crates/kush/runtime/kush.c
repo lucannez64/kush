@@ -4138,6 +4138,45 @@ int64_t kush_sys_wait_ready(int64_t fd, int64_t events, int64_t timeout_ms, int6
     *out = t->wait_result;
     return 0;
 }
+/* STD-SYS-EPOLL: the reactor calls of std.sched, which keeps its waiting
+   tasks itself. dup(2) with F_DUPFD_CLOEXEC, so several tasks can wait on
+   one descriptor, each on its own copy. */
+int64_t kush_sys_dup(int64_t fd, int64_t *out) {
+    int copy = fcntl((int)fd, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) return errno;
+    *out = copy;
+    return 0;
+}
+int64_t kush_sys_epoll_create(int64_t *out) {
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) return errno;
+    *out = ep;
+    return 0;
+}
+/* Register `fd` once (EPOLLONESHOT) for `events` (POLLIN, POLLOUT) with
+   `data` (0 <= data < 2^55) as its tag. */
+int64_t kush_sys_epoll_add(int64_t ep, int64_t fd, int64_t events, int64_t data) {
+    if (data < 0 || data >= ((int64_t)1 << 55)) return EINVAL;
+    struct epoll_event wanted;
+    memset(&wanted, 0, sizeof(wanted));
+    wanted.events = ((uint32_t)events & (EPOLLIN | EPOLLOUT)) | EPOLLONESHOT;
+    wanted.data.u64 = (uint64_t)data;
+    return epoll_ctl((int)ep, EPOLL_CTL_ADD, (int)fd, &wanted) != 0 ? errno : 0;
+}
+int64_t kush_sys_epoll_del(int64_t ep, int64_t fd) {
+    return epoll_ctl((int)ep, EPOLL_CTL_DEL, (int)fd, NULL) != 0 ? errno : 0;
+}
+/* Wait up to `timeout_ms` (-1 forever) for one event: its tag times 256
+   plus the events (poll(2) bits: 1 in, 4 out, 8 error, 16 hang-up), or -1
+   when none came. */
+int64_t kush_sys_epoll_wait(int64_t ep, int64_t timeout_ms, int64_t *out) {
+    if (timeout_ms < -1 || timeout_ms > INT32_MAX) return EINVAL;
+    struct epoll_event event;
+    int count = epoll_wait((int)ep, &event, 1, (int)timeout_ms);
+    if (count < 0) return errno;
+    *out = count == 0 ? -1 : (int64_t)(event.data.u64 << 8) | (int64_t)(event.events & 0x1f);
+    return 0;
+}
 /* PANIC-UNWIND-USE: whether a panic now unwinds instead of aborting. A
    thread body and a spawned task unwind to their entry, and their join
    raises the panic in the joiner; `main` unwinds only inside a Task.catch.

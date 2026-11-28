@@ -171,7 +171,24 @@ pub(crate) struct FileTable {
     /// Connections a poll on a listener already accepted, for the next
     /// `kush_sys_accept`.
     pub(crate) accepted: BTreeMap<i64, VecDeque<TcpStream>>,
+    /// STD-SYS-EPOLL: the copies `kush_sys_dup` made, each naming its
+    /// original. The tables above (a listener's accepted queue among them)
+    /// are keyed by the original, so a copy is an alias that only the epoll
+    /// calls and `kush_sys_close` take.
+    pub(crate) aliases: BTreeMap<i64, i64>,
+    /// Epoll sets from `kush_sys_epoll_create`: their registrations in the
+    /// order they were added.
+    pub(crate) epolls: BTreeMap<i64, Vec<EvalWatch>>,
     pub(crate) next: i64,
+}
+/// One registration of an evaluator epoll set.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EvalWatch {
+    fd: i64,
+    events: i64,
+    tag: i64,
+    /// EPOLLONESHOT: false once it reported, until it is removed.
+    armed: bool,
 }
 /// The evaluator's poll(2) on one descriptor (STD-PROC-NET-IN-KUSH,
 /// WEB-NET): `(errno, events)`, events 0 on timeout. There is no poll
@@ -293,6 +310,71 @@ impl FileTable {
     fn handle(&mut self) -> i64 {
         self.next = self.next.max(2) + 1;
         self.next
+    }
+    /// The descriptor an alias stands for, or `fd` itself.
+    fn original(&self, fd: i64) -> i64 {
+        self.aliases.get(&fd).copied().unwrap_or(fd)
+    }
+    /// Whether `fd` (or the original of an alias) is open.
+    fn known(&self, fd: i64) -> bool {
+        let fd = self.original(fd);
+        (0..=2).contains(&fd)
+            || self.open.contains_key(&fd)
+            || self.pipes.contains_key(&fd)
+            || self.pipe_writers.contains_key(&fd)
+            || self.sockets.contains_key(&fd)
+            || self.datagrams.contains_key(&fd)
+            || self.unbound.contains_key(&fd)
+            || self.listeners.contains_key(&fd)
+            || self.epolls.contains_key(&fd)
+    }
+}
+/// `kush_sys_epoll_wait` in the evaluator (STD-SYS-EPOLL): poll each armed
+/// registration in order without waiting, then again every millisecond
+/// until `timeout` (-1 forever). The first ready one is disarmed and
+/// reported as its tag times 256 plus its events; -1 when none was.
+fn eval_epoll_wait(files: &Mutex<FileTable>, ep: i64, timeout: i64) -> (i64, i64) {
+    if !(-1..=i64::from(i32::MAX)).contains(&timeout) {
+        return (22, 0);
+    }
+    let deadline = (timeout >= 0).then(|| Instant::now() + Duration::from_millis(timeout as u64));
+    loop {
+        let watches = {
+            let table = files.lock().unwrap();
+            let Some(watches) = table.epolls.get(&ep) else {
+                return (9, 0);
+            };
+            watches
+                .iter()
+                .filter(|watch| watch.armed)
+                .map(|watch| (watch.fd, table.original(watch.fd), watch.events, watch.tag))
+                .collect::<Vec<_>>()
+        };
+        for (fd, original, events, tag) in watches {
+            let happened = match eval_poll(files, original, events, 0) {
+                (0, happened) => happened,
+                // The original was closed under the copy: an error event,
+                // so the waiter wakes.
+                _ => 8,
+            };
+            if happened != 0 {
+                let mut table = files.lock().unwrap();
+                if let Some(watch) = table
+                    .epolls
+                    .get_mut(&ep)
+                    .and_then(|watches| watches.iter_mut().find(|watch| watch.fd == fd))
+                {
+                    watch.armed = false;
+                }
+                return (0, tag * 256 + (happened & 0x1f));
+            }
+        }
+        let now = Instant::now();
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            return (0, -1);
+        }
+        let step = Duration::from_millis(1);
+        thread::sleep(deadline.map_or(step, |deadline| step.min(deadline - now)));
     }
 }
 /// A pipe in the reference evaluator. It reaches end of file once its write
@@ -548,7 +630,9 @@ pub(crate) fn sys_call(
         "kush_sys_close" => {
             let fd = args.scalar(0);
             let mut table = system.files.lock().unwrap();
-            if let Some(writer) = table.pipe_writers.remove(&fd) {
+            if table.aliases.remove(&fd).is_some() || table.epolls.remove(&fd).is_some() {
+                (0, 0)
+            } else if let Some(writer) = table.pipe_writers.remove(&fd) {
                 writer.state.lock().unwrap().closed = true;
                 writer.ready.notify_all();
                 (0, 0)
@@ -875,6 +959,63 @@ pub(crate) fn sys_call(
             eval_poll(&system.files, fd, events, timeout)
         }
         "kush_sys_wait_ready" => return Err(internal()),
+        "kush_sys_dup" => {
+            let fd = args.scalar(0);
+            let mut table = system.files.lock().unwrap();
+            if table.known(fd) {
+                let original = table.original(fd);
+                let copy = table.handle();
+                table.aliases.insert(copy, original);
+                (0, copy)
+            } else {
+                (9, 0)
+            }
+        }
+        "kush_sys_epoll_create" => {
+            let mut table = system.files.lock().unwrap();
+            let ep = table.handle();
+            table.epolls.insert(ep, Vec::new());
+            (0, ep)
+        }
+        "kush_sys_epoll_add" => {
+            let (ep, fd, events, tag) = (
+                args.scalar(0),
+                args.scalar(1),
+                args.scalar(2),
+                args.scalar(3),
+            );
+            let mut table = system.files.lock().unwrap();
+            let known = table.known(fd);
+            match table.epolls.get_mut(&ep) {
+                None => (9, 0),
+                Some(_) if !known => (9, 0),
+                Some(_) if !(0..1 << 55).contains(&tag) => (22, 0),
+                Some(watches) if watches.iter().any(|watch| watch.fd == fd) => (17, 0), // EEXIST
+                Some(watches) => {
+                    watches.push(EvalWatch {
+                        fd,
+                        events: events & 5,
+                        tag,
+                        armed: true,
+                    });
+                    (0, 0)
+                }
+            }
+        }
+        "kush_sys_epoll_del" => {
+            let (ep, fd) = (args.scalar(0), args.scalar(1));
+            match system.files.lock().unwrap().epolls.get_mut(&ep) {
+                None => (9, 0),
+                Some(watches) => match watches.iter().position(|watch| watch.fd == fd) {
+                    None => (2, 0), // ENOENT
+                    Some(at) => {
+                        watches.remove(at);
+                        (0, 0)
+                    }
+                },
+            }
+        }
+        "kush_sys_epoll_wait" => eval_epoll_wait(&system.files, args.scalar(0), args.scalar(1)),
         "kush_sys_connect_start" => {
             let (list, index) = (args.scalar(0), args.scalar(1));
             let address = system

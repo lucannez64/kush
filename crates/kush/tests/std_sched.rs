@@ -301,3 +301,119 @@ fn main() -> Unit ! {{io, alloc}} {{
         }
     }
 }
+
+/// STD-SYS-EPOLL: sleeping tasks wake in deadline order while the others
+/// run; cancelling a waiting task wakes it with ECANCELED unless its wait
+/// is shielded.
+#[test]
+fn timers_wake_in_deadline_order_and_cancel_stops_a_wait() {
+    agree(
+        &format!(
+            "{PRELUDE}
+fn sleeper(id: i64, milliseconds: i64) -> i64 ! {{io, Sched}} {{
+    match sched.sleep_ms(milliseconds) {{
+        Result.Ok(_) => print_i64(id),
+        Result.Err(code) => print_i64(-code),
+    }}
+    id
+}}
+
+fn main() -> Unit ! {{io, alloc}} {{
+    let root = sched.run(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{
+        let a = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{ sleeper(1, 80) }}));
+        let b = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{ sleeper(2, 20) }}));
+        let c = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{ sleeper(3, 60) }}));
+        // Forever, until cancelled.
+        let d = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{
+            match sched.wait(-1, 0, -1) {{
+                Result.Ok(events) => print_i64(events),
+                Result.Err(code) => print_i64(-code),
+            }}
+            4
+        }}));
+        // Shielded: cancelling it does not stop the wait.
+        let e = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{
+            match sched.wait(-1, 256, 40) {{
+                Result.Ok(events) => print_i64(50 + events),
+                Result.Err(code) => print_i64(-code),
+            }}
+            5
+        }}));
+        let mut turns = 0;
+        while turns < 3 {{
+            let _ = sched.yield_now();
+            turns = turns + 1;
+        }}
+        print_i64(0);
+        sched.cancel(d);
+        sched.cancel(e);
+        done(sched.join(a)) + done(sched.join(b)) + done(sched.join(c))
+            + done(sched.join(d)) + done(sched.join(e))
+    }}));
+    print_i64(root);
+}}"
+        ),
+        "0\n-125\n2\n50\n3\n1\n4\n",
+    );
+}
+
+/// STD-SYS-EPOLL: tasks wait on a socket, two of them on the same one
+/// (each on its own copy); a wait for data times out until the peer closes,
+/// and the socket is writable at once.
+#[test]
+fn tasks_wait_on_a_socket() {
+    agree(
+        &format!(
+            "{PRELUDE}
+use std.net;
+use std.net.Conn;
+
+fn conn(result: Result<Conn, i64>) -> Conn ! {{io}} {{
+    match result {{
+        Result.Ok(conn) => conn,
+        Result.Err(code) => {{ print_i64(-code); panic() }},
+    }}
+}}
+
+fn readable(fd: i64) -> i64 ! {{io, Sched}} {{
+    match sched.wait(fd, 1, 5000) {{
+        Result.Ok(events) => events & 1,
+        Result.Err(code) => -code,
+    }}
+}}
+
+fn main() -> Unit ! {{io, alloc, suspend}} {{
+    let host = Bytes.from(\"127.0.0.1\");
+    let listener = match net.listen(&host, 0, 4, false) {{
+        Result.Ok(listener) => listener,
+        Result.Err(code) => {{ print_i64(-code); panic() }},
+    }};
+    let port = match net.local_port(&listener) {{ Result.Ok(port) => port, Result.Err(_) => 0 }};
+    // Outside a task scope the waits of std.net are plain polls.
+    let client = conn(net.connect(&host, port, 1000));
+    let server = conn(net.accept(&listener, 1000));
+    let fd = net.descriptor(&server);
+    let root = sched.run(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{
+        let a = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{ readable(fd) }}));
+        let b = sched.spawn(Fiber.new::<Sched>(fn() -> i64 ! {{Sched, io, alloc}} {{ readable(fd) }}));
+        // Nothing to read yet.
+        match sched.wait(fd, 1, 30) {{
+            Result.Ok(events) => print_i64(events),
+            Result.Err(code) => print_i64(-code),
+        }}
+        match sched.wait(fd, 4, 1000) {{
+            Result.Ok(events) => print_i64(events & 4),
+            Result.Err(code) => print_i64(-code),
+        }}
+        // The peer closes: both readers wake.
+        let _ = net.close(client);
+        done(sched.join(a)) * 10 + done(sched.join(b))
+    }}));
+    print_i64(root);
+    let _ = net.close(server);
+    let _ = net.close_listener(listener);
+}}"
+        ),
+        "0\n4\n11\n",
+    );
+}

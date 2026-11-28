@@ -285,6 +285,29 @@ shallow form of T2 with the continuation kept inside an owned value:
     (`kush_fiber_try_step`, status 2 for a panic). A task's panic is its
     outcome: the joiner's `join` raises it again, and `run` raises the panic
     of a task nobody joined once no task is ready.
+- STD-SYS-EPOLL:
+  - `std.sys` gained `dup`, `epoll_create`, `epoll_add` (EPOLLONESHOT,
+    tagged with the task's slot), `epoll_del` and `epoll_wait` (one event
+    per call, `tag * 256 + events`, -1 for none), as C shims next to
+    `kush_sys_wait_ready`.
+  - Request `Wait(fd, events, timeout)`: the task's slot goes to state 3
+    (4 when shielded) with its own dup of the descriptor and a deadline. As
+    in the C reactor, `run` checks the set every 64 turns while tasks are
+    ready, and sleeps until the nearest deadline when none is. Cancel ends
+    an unshielded wait with ECANCELED. Expired deadlines wake nearest first,
+    found by scanning the slots (a heap can come with STD-SCHED-FAST).
+  - Cost without waits (benchmarks/tasks, LLVM): a yield 45 to 46 ns, a
+    spawn and join 143 to 147 ns (Cranelift 188 to 200). Calling a
+    `ring_push` helper on the yield path cost about 2 ns, so the hot paths
+    write the push out; packing `Wait` to two fields keeps a request at
+    three words, though a one-field `Wait` measured the same.
+  - The evaluator has no epoll: its sets are lists of registrations polled
+    with `eval_poll` every millisecond, and a dup is an alias of the
+    original descriptor (the evaluator's tables, such as a listener's
+    accepted queue, are keyed by descriptor), which only the epoll calls
+    and `close` take.
+  - `std.net` and `std.time.wait_ms` still suspend through `Task`; they move
+    to `Sched` when `suspend` does (TASKS-SWITCH).
 - What the language lacked on the way, and how this works around it:
   `Vec.pop` is not available (the free list keeps a count), and a body's row
   must match the `Job` row exactly (fiber types are not covariant in the

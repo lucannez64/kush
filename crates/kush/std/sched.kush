@@ -15,8 +15,15 @@ module std.sched;
 // `yield_now` or `check_cancel`; a task that finishes with the bit set is
 // joined as `Cancelled`. A task's panic ends it and is raised again in the
 // task that joins it, or by `run` when nobody does.
+//
+// A task waits for a descriptor or a timeout with `wait` (STD-SYS-EPOLL):
+// it is parked off the queue with its own copy of the descriptor in an
+// epoll set. While tasks are ready, `run` checks the set every 64 turns;
+// when none is, it sleeps in epoll_wait until an event or the nearest
+// deadline.
 use std.fiber.FiberStep;
 use std.result.Result;
+use std.sys;
 use std.task.Panic;
 use std.task.TaskExit;
 
@@ -37,6 +44,11 @@ pub enum Request {
     Cancel(i64),
     /// Whether this task's cancellation was requested, as for `Yield`.
     CheckCancel,
+    /// Wait for a descriptor and a timeout, as `wait` documents: the
+    /// descriptor plus 1 (0 for none) times 1024 plus the events, then the
+    /// timeout. Packed, so a request stays three words. Replies the events,
+    /// 0 on timeout, or the negated errno.
+    Wait(i64, i64),
 }
 
 /// The scheduler's answer to a `Request`.
@@ -90,6 +102,33 @@ pub fn join(handle: i64) -> TaskExit<i64> ! {Sched} {
     }
 }
 
+/// Wait until `fd` has one of `events` (POLLIN, POLLOUT) or `timeout_ms`
+/// passes (-1 forever; with fd -1 only the timeout counts), while the other
+/// tasks run: the events that happened (POLLIN, POLLOUT, 8 error, 16
+/// hang-up), 0 on timeout. ECANCELED (125) when the task is, or while
+/// waiting becomes, cancelled, unless `events` includes WAIT_SHIELD (256).
+/// EINVAL (22) for a timeout below -1 or above 2^31 - 1, EBADF (9) for a
+/// descriptor above 2^31 - 1.
+pub fn wait(fd: i64, events: i64, timeout_ms: i64) -> Result<i64, i64> ! {Sched} {
+    if fd > 2147483647 { return Result.Err(9); }
+    let descriptor = if fd < 0 { 0 } else { fd + 1 };
+    let value = value_of(perform Sched(Request.Wait(descriptor * 1024 + (events & 1023), timeout_ms)));
+    if value < 0 { Result.Err(-value) } else { Result.Ok(value) }
+}
+
+/// Suspend the task for at least `milliseconds` (0 to 2^31 - 2; EINVAL
+/// otherwise) while the other tasks run. ECANCELED (125) when the task is
+/// cancelled before the time is up.
+pub fn sleep_ms(milliseconds: i64) -> Result<Unit, i64> ! {Sched} {
+    if milliseconds < 0 || milliseconds > 2147483646 { return Result.Err(22); }
+    // The clock is read in whole milliseconds, so one more keeps the wait
+    // from ending early.
+    match wait(-1, 0, milliseconds + 1) {
+        Result.Ok(_) => Result.Ok(()),
+        Result.Err(code) => Result.Err(code),
+    }
+}
+
 // The ready queue is a ring of slots whose size is a power of two: the
 // `count` oldest are at `(head + k) & (size - 1)`. Growing keeps each slot at
 // `(head + k)` masked by the new size, so `head` never moves.
@@ -120,6 +159,34 @@ fn ring_grow(ring: Vec<i64>, head: i64) -> Vec<i64> ! {alloc} {
         k = k + 1;
     }
     grown
+}
+
+/// `ring` with `slot` appended behind its `count` queued slots, grown first
+/// when it is full; the caller counts it. The yield, spawn and join paths
+/// write this out instead: the call costs a yield about 2 ns.
+fn ring_push(ring: Vec<i64>, head: i64, count: i64, slot: i64) -> Vec<i64> ! {alloc} {
+    let mut ring = ring;
+    if count == Vec.len(&ring) {
+        ring = ring_grow(ring, head);
+    }
+    let at = (head + count) & (Vec.len(&ring) - 1);
+    Vec.set(ring, at, slot)
+}
+
+/// The monotonic clock in milliseconds (0 when it cannot be read).
+fn now_ms() -> i64 ! {io} {
+    match sys.clock_gettime(1, 2) {
+        Result.Ok(ms) => ms,
+        Result.Err(_) => 0,
+    }
+}
+
+/// Remove a task's descriptor copy from the epoll set and close it.
+fn end_wait(ep: i64, copy: i64) -> Unit ! {io} {
+    if copy >= 0 {
+        let _ = sys.epoll_del(ep, copy);
+        let _ = sys.close(copy);
+    }
 }
 
 /// A handle names a slot and the generation of the task in it, so a slot
@@ -177,7 +244,8 @@ fn cancel_tree(
 pub fn run(root: Job) -> i64 ! {io, alloc} {
     let mut fibers: Vec<Job> = Vec.with_capacity(8);
     fibers = Vec.push(fibers, root);
-    // Per slot: 0 not started, 1 started, 2 finished.
+    // Per slot: 0 not started, 1 started, 2 finished, 3 waiting in `wait`,
+    // 4 waiting in a shielded `wait`.
     let mut states: Vec<i64> = Vec.with_capacity(8);
     states = Vec.push(states, 0);
     let mut generations: Vec<i64> = Vec.with_capacity(8);
@@ -198,6 +266,16 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
     cancelled = Vec.push(cancelled, false);
     // Finished tasks that panicked and that nobody has joined yet.
     let mut unjoined_panics = 0;
+    // A waiting task's descriptor copy in the epoll set `ep`, and its
+    // deadline on the monotonic clock in milliseconds; -1 for none.
+    let mut wait_fds: Vec<i64> = Vec.with_capacity(8);
+    wait_fds = Vec.push(wait_fds, -1);
+    let mut deadlines: Vec<i64> = Vec.with_capacity(8);
+    deadlines = Vec.push(deadlines, -1);
+    let mut waiting = 0;
+    let mut ep = -1;
+    // Turns since the epoll set was last checked.
+    let mut turns = 0;
     // Slots of joined tasks, for reuse: `free[0..free_count]`.
     let mut free: Vec<i64> = Vec.with_capacity(8);
     let mut free_count = 0;
@@ -211,6 +289,95 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
     let mut root_result = 0;
     let mut running = true;
     while running {
+        if waiting > 0 {
+            turns = turns + 1;
+        }
+        let idle = waiting > 0 && current < 0 && count == 0;
+        if idle || turns > 64 {
+            turns = 0;
+            // Sleep when no task is ready: until the nearest deadline, at
+            // most a minute at a time.
+            let mut timeout = 0;
+            if idle {
+                timeout = -1;
+                let now = now_ms();
+                let mut task = 0;
+                while task < Vec.len(&deadlines) {
+                    let deadline = Vec.get(&deadlines, task);
+                    if deadline >= 0 {
+                        let left = if deadline > now { deadline - now } else { 0 };
+                        if timeout < 0 || left < timeout {
+                            timeout = left;
+                        }
+                    }
+                    task = task + 1;
+                }
+                if timeout > 60000 {
+                    timeout = 60000;
+                }
+            }
+            // Every event that is there, the first after up to `timeout`.
+            let mut polling = true;
+            while polling {
+                match sys.epoll_wait(ep, timeout) {
+                    Result.Ok(event) => {
+                        let task = event >> 8;
+                        if event < 0 {
+                            polling = false;
+                        } else if task < Vec.len(&states)
+                            && Vec.get(&states, task) >= 3
+                            && Vec.get(&wait_fds, task) >= 0
+                        {
+                            end_wait(ep, Vec.get(&wait_fds, task));
+                            wait_fds = Vec.set(wait_fds, task, -1);
+                            deadlines = Vec.set(deadlines, task, -1);
+                            states = Vec.set(states, task, 1);
+                            replies = Vec.set(replies, task, Reply.Value(event & 31));
+                            ready = ring_push(ready, head, count, task);
+                            count = count + 1;
+                            waiting = waiting - 1;
+                        }
+                    },
+                    Result.Err(code) => {
+                        // Interrupted: the loop checks again.
+                        if code != sys.EINTR() {
+                            panic();
+                        }
+                        polling = false;
+                    },
+                }
+                timeout = 0;
+            }
+            // The expired deadlines, nearest first.
+            let now = now_ms();
+            let mut expiring = true;
+            while expiring {
+                let mut first = -1;
+                let mut task = 0;
+                while task < Vec.len(&deadlines) {
+                    let deadline = Vec.get(&deadlines, task);
+                    if deadline >= 0
+                        && deadline <= now
+                        && (first < 0 || deadline < Vec.get(&deadlines, first))
+                    {
+                        first = task;
+                    }
+                    task = task + 1;
+                }
+                if first < 0 {
+                    expiring = false;
+                } else {
+                    end_wait(ep, Vec.get(&wait_fds, first));
+                    wait_fds = Vec.set(wait_fds, first, -1);
+                    deadlines = Vec.set(deadlines, first, -1);
+                    states = Vec.set(states, first, 1);
+                    replies = Vec.set(replies, first, Reply.Value(0));
+                    ready = ring_push(ready, head, count, first);
+                    count = count + 1;
+                    waiting = waiting - 1;
+                }
+            }
+        }
         let mut slot = current;
         current = -1;
         if slot < 0 && count > 0 {
@@ -219,7 +386,8 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
             count = count - 1;
         }
         if slot < 0 {
-            running = false;
+            // Done unless a task waits: the next turn sleeps for it.
+            running = waiting > 0;
         } else {
             let step = if Vec.get(&states, slot) == 0 {
                 states = Vec.set(states, slot, 1);
@@ -239,6 +407,51 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
                     let at = (head + count) & (Vec.len(&ready) - 1);
                     ready = Vec.set(ready, at, slot);
                     count = count + 1;
+                },
+                Result.Ok(FiberStep.Performed(Request.Wait(what, timeout))) => {
+                    let fd = (what >> 10) - 1;
+                    let events = what & 1023;
+                    let shielded = (events & sys.WAIT_SHIELD()) != 0;
+                    let mut failed = 0;
+                    if timeout < -1 || timeout > 2147483647 {
+                        failed = 22;
+                    } else if Vec.get(&cancelled, slot) && !shielded {
+                        failed = sys.ECANCELED();
+                    } else if ep < 0 {
+                        match sys.epoll_create() {
+                            Result.Ok(created) => { ep = created; },
+                            Result.Err(code) => { failed = code; },
+                        }
+                    }
+                    // The task's own copy, so several can wait on one
+                    // descriptor.
+                    let mut copy = -1;
+                    if failed == 0 && fd >= 0 {
+                        match sys.dup(fd) {
+                            Result.Ok(made) => { copy = made; },
+                            Result.Err(code) => { failed = code; },
+                        }
+                    }
+                    if copy >= 0 {
+                        match sys.epoll_add(ep, copy, events & (sys.POLLIN() | sys.POLLOUT()), slot) {
+                            Result.Ok(_) => {},
+                            Result.Err(code) => {
+                                let _ = sys.close(copy);
+                                copy = -1;
+                                failed = code;
+                            },
+                        }
+                    }
+                    if failed != 0 {
+                        replies = Vec.set(replies, slot, Reply.Value(-failed));
+                        current = slot;
+                    } else {
+                        wait_fds = Vec.set(wait_fds, slot, copy);
+                        let deadline = if timeout < 0 { -1 } else { now_ms() + timeout };
+                        deadlines = Vec.set(deadlines, slot, deadline);
+                        states = Vec.set(states, slot, if shielded { 4 } else { 3 });
+                        waiting = waiting + 1;
+                    }
                 },
                 Result.Ok(FiberStep.Performed(Request.CheckCancel)) => {
                     replies = Vec.set(replies, slot, flag(Vec.get(&cancelled, slot)));
@@ -267,6 +480,8 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
                         waiters = Vec.push(waiters, -1);
                         parents = Vec.push(parents, parent);
                         cancelled = Vec.push(cancelled, false);
+                        wait_fds = Vec.push(wait_fds, -1);
+                        deadlines = Vec.push(deadlines, -1);
                     }
                     if count == Vec.len(&ready) {
                         ready = ring_grow(ready, head);
@@ -286,6 +501,21 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
                         && Vec.get(&states, target) != 2
                     {
                         cancelled = cancel_tree(cancelled, &states, &parents, &generations, target);
+                        // A cancelled task stops an unshielded wait.
+                        let mut task = 0;
+                        while task < Vec.len(&states) {
+                            if Vec.get(&states, task) == 3 && Vec.get(&cancelled, task) {
+                                end_wait(ep, Vec.get(&wait_fds, task));
+                                wait_fds = Vec.set(wait_fds, task, -1);
+                                deadlines = Vec.set(deadlines, task, -1);
+                                states = Vec.set(states, task, 1);
+                                replies = Vec.set(replies, task, Reply.Value(-sys.ECANCELED()));
+                                ready = ring_push(ready, head, count, task);
+                                count = count + 1;
+                                waiting = waiting - 1;
+                            }
+                            task = task + 1;
+                        }
                     }
                     replies = Vec.set(replies, slot, Reply.Value(0));
                     current = slot;
@@ -352,6 +582,9 @@ pub fn run(root: Job) -> i64 ! {io, alloc} {
                 }
             }
         }
+    }
+    if ep >= 0 {
+        let _ = sys.close(ep);
     }
     if unjoined_panics > 0 {
         panic();

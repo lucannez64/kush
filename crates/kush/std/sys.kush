@@ -191,3 +191,22 @@ pub foreign "kush_sys_connect_start" fn connect_start(list: i64, index: i64) -> 
 /// The outcome of a started connection; on success the socket is in
 /// blocking mode, like `connect`'s.
 pub foreign "kush_sys_connect_finish" fn connect_finish(fd: i64) -> Result<Unit, i64> ! {io};
+
+// The reactor of std.sched (STD-SYS-EPOLL), which keeps its waiting tasks
+// itself.
+
+/// A new descriptor for the same file (F_DUPFD_CLOEXEC), so several tasks
+/// can each register their own copy. In the reference evaluator the copy
+/// is an alias: only `epoll_add`, `epoll_del` and `close` take it.
+pub foreign "kush_sys_dup" fn dup(fd: i64) -> Result<i64, i64> ! {io};
+/// epoll_create1(EPOLL_CLOEXEC).
+pub foreign "kush_sys_epoll_create" fn epoll_create() -> Result<i64, i64> ! {io};
+/// Register `fd` for one event among `events` (POLLIN, POLLOUT), tagged
+/// `data` (0 <= data < 2^55): EPOLLONESHOT, so it reports once until it is
+/// removed with `epoll_del`. EEXIST (17) when `fd` is registered already.
+pub foreign "kush_sys_epoll_add" fn epoll_add(ep: i64, fd: i64, events: i64, data: i64) -> Result<Unit, i64> ! {io};
+pub foreign "kush_sys_epoll_del" fn epoll_del(ep: i64, fd: i64) -> Result<Unit, i64> ! {io};
+/// Wait up to `timeout_ms` (-1 forever) for one event: its tag times 256
+/// plus the events that happened (POLLIN, POLLOUT, 8 error, 16 hang-up), or
+/// -1 when none came.
+pub foreign "kush_sys_epoll_wait" fn epoll_wait(ep: i64, timeout_ms: i64) -> Result<i64, i64> ! {io};
