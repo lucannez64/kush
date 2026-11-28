@@ -376,8 +376,54 @@ fn main() -> Unit ! {{io, alloc, suspend}} {{
     );
 }
 
-/// Dropping a fiber that has not finished unwinds it natively: what its
-/// frames own is freed. (The evaluator cannot unwind from a drop.)
+/// Dropping a suspended fiber unwinds it at once, in the evaluator as
+/// natively: the unwind cleanup of a linear value its frame holds runs
+/// before the code after the drop (EVAL-FIBER-DISCONTINUE).
+#[test]
+fn dropping_a_suspended_fiber_runs_its_unwind_cleanups() {
+    agree(
+        &format!(
+            "{PRELUDE}
+#[linear(unwind = discard)]
+struct Token {{ id: i64 }}
+
+fn discard(t: Token) -> Unit ! {{io}} {{
+    let Token {{ id }} = t;
+    print_i64(id);
+}}
+
+fn guarded(id: i64) -> i64 ! {{Emit, io}} {{
+    let t = Token {{ id: id }};
+    let reply = perform Emit(id * 10);
+    let Token {{ id }} = t;
+    reply + id
+}}
+
+fn main() -> Unit ! {{io, alloc}} {{
+    {{
+        let mut f = Fiber.new::<Emit>(fn() -> i64 ! {{Emit, io}} {{ guarded(9) }});
+        match Fiber.start(&mut f) {{
+            FiberStep.Performed(request) => print_i64(request),
+            FiberStep.Finished(_) => print_i64(-1),
+        }}
+    }}
+    print_i64(3);
+    // In a vector, dropped with it.
+    let mut fibers: Vec<Fiber<i64, i64, once fn() -> i64 ! {{io}}>> = Vec.with_capacity(2);
+    fibers = Vec.push(fibers, Fiber.new::<Emit>(fn() -> i64 ! {{Emit, io}} {{ guarded(4) }}));
+    fibers = Vec.push(fibers, Fiber.new::<Emit>(fn() -> i64 ! {{Emit, io}} {{ guarded(5) }}));
+    Fiber.start(&mut fibers[0]);
+    Fiber.start(&mut fibers[1]);
+    fibers = Vec.clear(fibers);
+    print_i64(Vec.len(&fibers));
+}}"
+        ),
+        "90\n9\n3\n5\n4\n0\n",
+    );
+}
+
+/// Dropping a fiber that has not finished unwinds it: what its frames own
+/// is freed.
 #[test]
 fn dropping_a_suspended_fiber_frees_what_it_holds() {
     let source = format!(
@@ -414,6 +460,9 @@ fn main() -> Unit ! {{io, alloc, suspend}} {{
     }}
 }}"
     );
+    let evaluated = run(&source, true, &[]);
+    assert!(evaluated.success, "eval: {}", evaluated.stderr);
+    assert_eq!(evaluated.stdout, "41\n1\n2\n", "eval");
     for flags in native_builds() {
         let mut flags = flags.clone();
         flags.push("--stats");

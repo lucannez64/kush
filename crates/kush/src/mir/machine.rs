@@ -317,6 +317,9 @@ struct Machine<'p, 'o> {
     /// Runtime callbacks running to their result inside an operation
     /// ([`Machine::call_nested`]); a task cannot switch while one runs.
     nested: usize,
+    /// While a dropped fiber unwinds (EVAL-FIBER-DISCONTINUE), the task
+    /// that dropped it: the nested run ends when that task is current again.
+    stop_at: Option<usize>,
     /// With the task runtime, every task (the root first) and the one
     /// running; `stack`, `handlers`, `kstack` and `unwinding` are its own.
     tasks: Vec<tasks::TaskRecord>,
@@ -431,6 +434,7 @@ impl<'p, 'o> Machine<'p, 'o> {
             next_cell: 1,
             kstack: effects::KStack::default(),
             nested: 0,
+            stop_at: None,
             tasks: Vec::new(),
             current: 0,
             ready: Default::default(),
@@ -622,6 +626,10 @@ impl Machine<'_, '_> {
                 )));
             }
             self.fuel -= 1;
+            // A dropped fiber finished unwinding and its dropper is back.
+            if self.stop_at == Some(self.current) && !self.tasks.is_empty() {
+                return Ok(Vec::new());
+            }
             // A compile-time generator's allocations are bounded.
             if self.generation
                 && (self.memory.live_heap > 1024

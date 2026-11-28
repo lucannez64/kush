@@ -141,9 +141,9 @@ is raised again in the code that resumed it. A fiber may perform `suspend`
 (`Task.yield`, `Task.join`, task I/O) between its suspensions; that switches
 tasks as it would outside the fiber.
 
-Resuming a fiber that has finished panics. In `kush eval`, dropping a fiber
-that is suspended stops with an "unsupported" error; native programs unwind
-it.
+Resuming a fiber that has finished panics. A suspended fiber is unwound
+when it is dropped, before the code after the drop runs: the unwind
+cleanups of the linear values in its frames run then.
 
 The operation is named explicitly:
 

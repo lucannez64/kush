@@ -85,6 +85,8 @@ pub(super) struct TaskRecord {
     /// A fiber's request on its way to the resumer, or its reply on the way
     /// back.
     pub(super) exchange: Option<Words>,
+    /// A dropped fiber: its suspension panics, which unwinds it.
+    pub(super) discontinued: bool,
     /// The control block and stack the stats count.
     pub(super) bookkeeping: [i64; 2],
 }
@@ -113,6 +115,7 @@ impl TaskRecord {
             bookkeeping,
             fiber: false,
             exchange: None,
+            discontinued: false,
         }
     }
 }
@@ -426,6 +429,14 @@ impl Machine<'_, '_> {
         self.tasks[resumer].state = State::Ready;
         self.ready.push_front(resumer);
         Ok(Flow::Suspend(Box::new(move |machine, _| {
+            if machine.tasks[current].discontinued {
+                // Dropped while suspended: unwind its frames. Its outcome is
+                // never reported.
+                return Ok(Flow::Panic(Diagnostic::new(
+                    span,
+                    "panic: a dropped fiber unwinds",
+                )));
+            }
             let Some(reply) = machine.tasks[current].exchange.take() else {
                 return fault("a fiber resumed without a reply");
             };
@@ -434,8 +445,8 @@ impl Machine<'_, '_> {
     }
 
     /// The release of a `Fiber` value: its bookkeeping, and the closure of a
-    /// fiber that never ran. A suspended fiber would have to unwind, which
-    /// the machine cannot do from a drop.
+    /// fiber that never ran. A suspended fiber is unwound first, as natively
+    /// (EVAL-FIBER-DISCONTINUE).
     pub(super) fn fiber_drop(&mut self, fiber: usize) -> Run<()> {
         if fiber >= self.tasks.len() || !self.tasks[fiber].fiber {
             return fault("a fiber handle that names no fiber");
@@ -445,9 +456,34 @@ impl Machine<'_, '_> {
                 self.drop_environment(environment)?;
             }
         } else if self.tasks[fiber].outcome.is_none() {
-            return unsupported("dropping a fiber that has not finished");
+            self.fiber_discontinue(fiber)?;
         }
         self.release_bookkeeping(fiber)
+    }
+
+    /// Unwind the suspended `fiber` before the current task goes on: run it,
+    /// with its suspension panicking, in a nested run that ends when its end
+    /// wakes the current task. Nothing it runs on the way may switch tasks.
+    fn fiber_discontinue(&mut self, fiber: usize) -> Run<()> {
+        if self.tasks[fiber].waiter.is_some() || self.tasks[fiber].resume.is_none() {
+            return fault("a dropped fiber that is not suspended");
+        }
+        let current = self.current;
+        self.tasks[fiber].discontinued = true;
+        self.tasks[fiber].exchange = None;
+        self.tasks[fiber].waiter = Some(current);
+        self.tasks[current].state = State::Blocked;
+        let outer = self.stop_at.replace(current);
+        self.nested += 1;
+        self.switch_to(fiber);
+        let result = self.run();
+        self.nested -= 1;
+        self.stop_at = outer;
+        result?;
+        if self.current != current || self.tasks[fiber].outcome.is_none() {
+            return fault("a dropped fiber did not end");
+        }
+        Ok(())
     }
 
     /// `Task.spawn` / `Thread.spawn`: a new ready task running the `once`

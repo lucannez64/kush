@@ -255,9 +255,12 @@ shallow form of T2 with the continuation kept inside an owned value:
   `kush_fiber_result` to build the `FiberStep`.
 - Evaluator: a fiber is a task record (`fiber: true`) run in place of its
   resumer; a perform of the fiber cell suspends it with the request as its
-  exchange. Limit: dropping a suspended fiber stops with "unsupported",
-  since a drop cannot unwind another task in the evaluator; native code does
-  it.
+  exchange. Dropping a suspended fiber (EVAL-FIBER-DISCONTINUE) marks it,
+  makes the dropping task its waiter, and runs it in a nested run: its
+  suspension raises a panic that unwinds its frames, its end wakes the
+  dropper, and the nested run ends when the dropper is current again
+  (`Machine::stop_at`). No task switch is allowed on the way, as in other
+  nested runs.
 - A fiber may be resumed by any task of the OS thread that made it (it
   runs in the task that resumes it). A thread body cannot capture or return
   one; the runtime also checks the thread.
