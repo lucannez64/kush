@@ -457,6 +457,29 @@ against the C policy): yield 31 / 31-32 against 31-32 / 32-33 ns, spawn and
 join 93 / 110 against 100 / 115 ns, scope join 90 / 88.5 against 90 / 89
 ns, echo 15.23 / 15.62 against 15.24 / 15.45 µs (within the noise).
 
+After the default switched (TASKS-SWITCH step 3), echo was still about 1%
+slower. What closed it:
+
+- A waiting task registers its own descriptor copy with epoll (tagged with
+  its slot) before it asks, checks its own cancellation, and removes the
+  copy when it runs again; both policies only keep the deadline. The Kush
+  loop reads a wait with one call (`kush_sched_wait`: timeout and shield in
+  one word) and gets the epoll set from `kush_sched_epoll`.
+- A count of waiting tasks with a deadline: with none, a poll reads no
+  clock and scans no deadlines (the echo's waits have none).
+- What only waits use is in one `cold` vector (3 words, then 3 per slot),
+  so the loop keeps few values live across a switch; Cranelift had
+  spilled more with each new variable. `break` ends the loop at EXIT.
+- FINISH and JOIN are tested first. Two children per `kush_sched_spawned`
+  call helped the scope join but cost Cranelift's spawn and join more, so
+  it stays one per call.
+
+User-space cycles, Kush loop against the C policy (perf stat, three runs
+each, 2026-11-28): LLVM yield -6%, spawn and join -9%, scope join +1%,
+echo -9%; Cranelift yield 0%, spawn and join -7%, scope join +3%, echo -2%.
+The scope join drains 64 children per request with one call each; that is
+what is left.
+
 ## 8. Decisions (user, 2026-11-27)
 
 Each recommendation below was accepted: T1 fibers, T2 shallow resumption

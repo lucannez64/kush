@@ -612,34 +612,61 @@ foreign "kush_sched_reply" fn task_reply(slot: i64, reply: i64) -> Unit ! {io};
 foreign "kush_sched_spawned" fn task_spawned(slot: i64) -> i64 ! {io};
 foreign "kush_sched_child" fn task_child(parent: i64, after: i64) -> i64 ! {io};
 foreign "kush_sched_finished" fn task_finished(slot: i64) -> i64 ! {io};
-foreign "kush_sched_cancelled" fn task_cancelled(slot: i64) -> i64 ! {io};
 foreign "kush_sched_mark_cancelled" fn task_mark_cancelled(slot: i64) -> Unit ! {io};
-foreign "kush_sched_wait_fd" fn task_wait_fd(slot: i64) -> i64 ! {io};
-foreign "kush_sched_wait_events" fn task_wait_events(slot: i64) -> i64 ! {io};
-foreign "kush_sched_wait_timeout" fn task_wait_timeout(slot: i64) -> i64 ! {io};
+foreign "kush_sched_wait" fn task_wait(slot: i64) -> i64 ! {io};
+foreign "kush_sched_epoll" fn task_epoll() -> i64 ! {io};
+
+// `task_loop` keeps what only waits use in one `cold` vector, so that few
+// values stay live across a switch (STD-SCHED-FAST): words 0 to 2 are the
+// number of waiting tasks with a
+// deadline (with none, a poll reads no clock and scans no deadlines), the
+// last wait's sequence number and the turns since the last poll; then 3
+// words per slot (`cold_slot`). A waiting task registered its own
+// descriptor copy in the thread's epoll set, tagged with its slot, before it
+// asked, and removes it when it runs again (kush_sys_wait_ready).
+
+/// Where field `field` of `slot` is in the cold vector: 0 whether it waits
+/// (0 no, 1 yes, 2 shielded), 1 its deadline (-1 for none), 2 its wait's
+/// sequence number, which orders the waits as the C reactor's list does
+/// (the newest first).
+fn cold_slot(slot: i64, field: i64) -> i64 ! {} {
+    3 + slot * 3 + field
+}
+
+/// The cold words of one more slot, which does not wait.
+fn push_slot(cold: Vec<i64>) -> Vec<i64> ! {alloc} {
+    let mut cold = Vec.push(cold, 0);
+    cold = Vec.push(cold, -1);
+    Vec.push(cold, 0)
+}
+
+/// End the wait of `task`: it no longer counts as waiting with a deadline.
+fn end_slot_wait(cold: Vec<i64>, task: i64) -> Vec<i64> ! {} {
+    let mut cold = cold;
+    if Vec.get(&cold, cold_slot(task, 1)) >= 0 {
+        let timed = Vec.get(&cold, 0) - 1;
+        cold = Vec.set(cold, 0, timed);
+    }
+    cold = Vec.set(cold, cold_slot(task, 1), -1);
+    Vec.set(cold, cold_slot(task, 0), 0)
+}
 
 /// Run the tasks of this thread, starting with request `word` of task
 /// `first`, until the root's end asks to exit.
 fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
-    // Per slot: the task joining it (-1 for none); whether it waits in
-    // `wait` (0 no, 1 yes, 2 shielded) with its descriptor copy and
-    // deadline; `sequences` orders the waits as the C reactor's list does
-    // (the newest first). The rest is the C task's: whether it finished or
-    // was cancelled, and the reply it reads (STD-SCHED-FAST: the paths of
-    // yield, spawn and join touch only the ring and the waiters).
+    // Per slot, the task joining it (-1 for none); its wait is in `cold`,
+    // and the rest is the C task's: whether it finished or was cancelled,
+    // and the reply it reads. The paths of yield, spawn and join touch
+    // only the ring and the waiters.
     let mut waiters: Vec<i64> = Vec.with_capacity(64);
-    let mut waits: Vec<i64> = Vec.with_capacity(64);
-    let mut wait_fds: Vec<i64> = Vec.with_capacity(64);
-    let mut deadlines: Vec<i64> = Vec.with_capacity(64);
-    let mut sequences: Vec<i64> = Vec.with_capacity(64);
-    let mut known = 0;
-    while known <= first {
+    // 120 words keep the block within the allocator pool's 1 KiB limit.
+    let mut cold: Vec<i64> = Vec.with_capacity(120);
+    cold = Vec.push(cold, 0);
+    cold = Vec.push(cold, 0);
+    cold = Vec.push(cold, 0);
+    while Vec.len(&waiters) <= first {
         waiters = Vec.push(waiters, -1);
-        waits = Vec.push(waits, 0);
-        wait_fds = Vec.push(wait_fds, -1);
-        deadlines = Vec.push(deadlines, -1);
-        sequences = Vec.push(sequences, 0);
-        known = known + 1;
+        cold = push_slot(cold);
     }
     let mut ready = ring_new();
     // The ring's size minus one, kept here so a push or a pop reads no
@@ -648,13 +675,9 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
     let mut head = 0;
     let mut count = 0;
     let mut waiting = 0;
-    let mut sequence = 0;
-    let mut turns = 0;
-    let mut ep = -1;
     let mut slot = first;
     let mut word = word;
-    let mut running = true;
-    while running {
+    loop {
         // The tasks `slot` spawned since its last request, in order. A
         // reused slot needs no reset: its waiter is -1 again once its task
         // finished, and it waits no more.
@@ -663,13 +686,9 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
             let next = task_spawned(slot);
             let child = next >> 1;
             more = (next & 1) != 0;
-            while known <= child {
+            while Vec.len(&waiters) <= child {
                 waiters = Vec.push(waiters, -1);
-                waits = Vec.push(waits, 0);
-                wait_fds = Vec.push(wait_fds, -1);
-                deadlines = Vec.push(deadlines, -1);
-                sequences = Vec.push(sequences, 0);
-                known = known + 1;
+                cold = push_slot(cold);
             }
             if count > mask {
                 ready = ring_grow(ready, head);
@@ -682,7 +701,23 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
         let target = word >> 4;
         // A task that goes on at once (-1: the next ready one).
         let mut next = -1;
-        if kind == 1 {
+        // The most frequent requests first: every task finishes once.
+        if kind == 5 {
+            // Finished: wake the task joining it.
+            let waiter = Vec.get(&waiters, slot);
+            if waiter >= 0 {
+                waiters = Vec.set(waiters, slot, -1);
+                if count > mask {
+                    ready = ring_grow(ready, head);
+                    mask = Vec.len(&ready) - 1;
+                }
+                ready = Vec.set(ready, Int.wrapping_add::<i64>(head, count) & mask, waiter);
+                count = Int.wrapping_add::<i64>(count, 1);
+            }
+        } else if kind == 2 {
+            // Join: a task asks only for one that has not finished.
+            waiters = Vec.set(waiters, target, slot);
+        } else if kind == 1 {
             // Yield. Only a wait reads its reply, so none is set here.
             if count > mask {
                 ready = ring_grow(ready, head);
@@ -690,9 +725,6 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
             }
             ready = Vec.set(ready, Int.wrapping_add::<i64>(head, count) & mask, slot);
             count = Int.wrapping_add::<i64>(count, 1);
-        } else if kind == 2 {
-            // Join: a task asks only for one that has not finished.
-            waiters = Vec.set(waiters, target, slot);
         } else if kind == 3 {
             // Cancel `target` and its unfinished descendants, depth first
             // in spawn order, as kush_task_request_cancel does.
@@ -704,11 +736,8 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                 let task = Vec.get(&pending, top);
                 if task_finished(task) == 0 {
                     task_mark_cancelled(task);
-                    if Vec.get(&waits, task) == 1 {
-                        end_wait(ep, Vec.get(&wait_fds, task));
-                        wait_fds = Vec.set(wait_fds, task, -1);
-                        deadlines = Vec.set(deadlines, task, -1);
-                        waits = Vec.set(waits, task, 0);
+                    if Vec.get(&cold, cold_slot(task, 0)) == 1 {
+                        cold = end_slot_wait(cold, task);
                         task_reply(task, -sys.ECANCELED());
                         ready = ring_push(ready, head, count, task);
                         mask = Vec.len(&ready) - 1;
@@ -738,66 +767,25 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
             }
             next = slot;
         } else if kind == 4 {
-            // Wait for a descriptor and a deadline.
-            let fd = task_wait_fd(slot);
-            let events = task_wait_events(slot);
-            let timeout = task_wait_timeout(slot);
-            let shield = (events & sys.WAIT_SHIELD()) != 0;
-            let mut failed = 0;
-            if !shield && task_cancelled(slot) != 0 {
-                failed = sys.ECANCELED();
-            } else if ep < 0 {
-                match sys.epoll_create() {
-                    Result.Ok(created) => { ep = created; },
-                    Result.Err(code) => { failed = code; },
-                }
+            // Wait for a descriptor (the task registered it, and refused a
+            // cancelled wait itself) and a deadline.
+            let wait = task_wait(slot);
+            let timeout = (wait >> 1) - 1;
+            let shield = (wait & 1) != 0;
+            let deadline = if timeout < 0 { -1 } else { now_ms() + timeout };
+            cold = Vec.set(cold, cold_slot(slot, 1), deadline);
+            if deadline >= 0 {
+                let timed = Vec.get(&cold, 0) + 1;
+                cold = Vec.set(cold, 0, timed);
             }
-            // The task's own copy, so several can wait on one descriptor.
-            let mut copy = -1;
-            if failed == 0 && fd >= 0 {
-                match sys.dup(fd) {
-                    Result.Ok(made) => { copy = made; },
-                    Result.Err(code) => { failed = code; },
-                }
-            }
-            if copy >= 0 {
-                match sys.epoll_add(ep, copy, events & (sys.POLLIN() | sys.POLLOUT()), slot) {
-                    Result.Ok(_) => {},
-                    Result.Err(code) => {
-                        let _ = sys.close(copy);
-                        copy = -1;
-                        failed = code;
-                    },
-                }
-            }
-            if failed != 0 {
-                next = slot;
-                task_reply(slot, -failed);
-            } else {
-                wait_fds = Vec.set(wait_fds, slot, copy);
-                let deadline = if timeout < 0 { -1 } else { now_ms() + timeout };
-                deadlines = Vec.set(deadlines, slot, deadline);
-                sequence = sequence + 1;
-                sequences = Vec.set(sequences, slot, sequence);
-                waits = Vec.set(waits, slot, if shield { 2 } else { 1 });
-                waiting = waiting + 1;
-            }
-        } else if kind == 5 {
-            // Finished: wake the task joining it.
-            let waiter = Vec.get(&waiters, slot);
-            if waiter >= 0 {
-                waiters = Vec.set(waiters, slot, -1);
-                if count > mask {
-                    ready = ring_grow(ready, head);
-                    mask = Vec.len(&ready) - 1;
-                }
-                ready = Vec.set(ready, Int.wrapping_add::<i64>(head, count) & mask, waiter);
-                count = Int.wrapping_add::<i64>(count, 1);
-            }
+            let sequence = Vec.get(&cold, 1) + 1;
+            cold = Vec.set(cold, 1, sequence);
+            cold = Vec.set(cold, cold_slot(slot, 2), sequence);
+            cold = Vec.set(cold, cold_slot(slot, 0), if shield { 2 } else { 1 });
+            waiting = waiting + 1;
         } else if kind == 6 {
             // The root's end.
-            running = false;
-            next = slot;
+            break;
         } else {
             panic();
         }
@@ -807,20 +795,23 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                 if count == 0 {
                     poll = true;
                 } else {
-                    turns = turns + 1;
+                    let turns = Vec.get(&cold, 2) + 1;
+                    cold = Vec.set(cold, 2, turns);
                     poll = turns % 64 == 0;
                 }
             }
             if poll {
-                let block = count == 0;
-                let now = now_ms();
+                let ep = task_epoll();
+                let timed = Vec.get(&cold, 0);
+                let known = Vec.len(&waiters);
+                let now = if timed > 0 { now_ms() } else { 0 };
                 let mut timeout = 0;
-                if block {
+                if count == 0 {
                     let mut nearest = -1;
-                    let mut task = 0;
+                    let mut task = if timed > 0 { 0 } else { known };
                     while task < known {
-                        let deadline = Vec.get(&deadlines, task);
-                        if Vec.get(&waits, task) != 0
+                        let deadline = Vec.get(&cold, cold_slot(task, 1));
+                        if Vec.get(&cold, cold_slot(task, 0)) != 0
                             && deadline >= 0
                             && (nearest < 0 || deadline < nearest)
                         {
@@ -850,13 +841,9 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                     let task = event >> 8;
                     if event >= 0
                         && task < known
-                        && Vec.get(&waits, task) != 0
-                        && Vec.get(&wait_fds, task) >= 0
+                        && Vec.get(&cold, cold_slot(task, 0)) != 0
                     {
-                        end_wait(ep, Vec.get(&wait_fds, task));
-                        wait_fds = Vec.set(wait_fds, task, -1);
-                        deadlines = Vec.set(deadlines, task, -1);
-                        waits = Vec.set(waits, task, 0);
+                        cold = end_slot_wait(cold, task);
                         task_reply(task, event & 31);
                         ready = ring_push(ready, head, count, task);
                         mask = Vec.len(&ready) - 1;
@@ -866,17 +853,20 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                     index = index + 1;
                 }
                 // The expired deadlines, the newest wait first.
-                let now = now_ms();
-                let mut expiring = true;
+                let timed = Vec.get(&cold, 0);
+                let now = if timed > 0 { now_ms() } else { 0 };
+                let mut expiring = timed > 0;
                 while expiring {
                     let mut found = -1;
                     let mut task = 0;
                     while task < known {
-                        let deadline = Vec.get(&deadlines, task);
-                        if Vec.get(&waits, task) != 0
+                        let deadline = Vec.get(&cold, cold_slot(task, 1));
+                        if Vec.get(&cold, cold_slot(task, 0)) != 0
                             && deadline >= 0
                             && now >= deadline
-                            && (found < 0 || Vec.get(&sequences, task) > Vec.get(&sequences, found))
+                            && (found < 0
+                                || Vec.get(&cold, cold_slot(task, 2))
+                                    > Vec.get(&cold, cold_slot(found, 2)))
                         {
                             found = task;
                         }
@@ -885,10 +875,7 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                     if found < 0 {
                         expiring = false;
                     } else {
-                        end_wait(ep, Vec.get(&wait_fds, found));
-                        wait_fds = Vec.set(wait_fds, found, -1);
-                        deadlines = Vec.set(deadlines, found, -1);
-                        waits = Vec.set(waits, found, 0);
+                        cold = end_slot_wait(cold, found);
                         task_reply(found, 0);
                         ready = ring_push(ready, head, count, found);
                         mask = Vec.len(&ready) - 1;
@@ -908,12 +895,7 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                 panic();
             }
         }
-        if running {
-            slot = next;
-            word = task_switch(slot);
-        }
-    }
-    if ep >= 0 {
-        let _ = sys.close(ep);
+        slot = next;
+        word = task_switch(slot);
     }
 }

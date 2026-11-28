@@ -3426,20 +3426,20 @@ struct KushTask {
     struct KushFiber *fiber;
     void *stack_base;
     size_t stack_total;
-    /* WEB-REACTOR: a task parked in kush_sys_wait_ready. wait_fd is its own
-       duplicate of the descriptor, registered one-shot with epoll (-1 for a
-       pure timer); wait_deadline is in monotonic ms (-1 for none). The
-       wait's reply is the events, 0 on timeout, or minus the errno. */
-    int waiting_io, wait_fd, wait_shielded;
+    /* WEB-REACTOR: a task parked in kush_sys_wait_ready, which registered
+       its own duplicate of the descriptor one-shot with epoll, tagged with
+       its slot, and removes it when it runs again. wait_deadline is in
+       monotonic ms (-1 for none). The wait's reply is the events, 0 on
+       timeout, or minus the errno. */
+    int waiting_io, wait_shielded;
     /* PANIC-UNWIND-USE: active Task.catch bodies in this task, and whether a
        panic unwound the whole task (its join raises it again). */
     int catch_depth, panicked;
     /* FND-ROWS-PANIC: runtime callbacks in progress where a panic aborts. */
     int nounwind_depth;
     int64_t wait_deadline;
-    /* A WAIT request: the descriptor (-1 for none), its events and the
-       timeout in ms (-1 forever). */
-    int64_t wait_target, wait_events, wait_timeout;
+    /* A WAIT request's timeout in ms (-1 forever). */
+    int64_t wait_timeout;
     KushTask *wait_previous, *wait_next;
 };
 /* Slot table: kush_task_count slots have ever been used, freed ones are on
@@ -3894,11 +3894,7 @@ static void kush_reactor_wake(KushTask *t, int64_t result) {
     else kush_waiting = t->wait_next;
     if (t->wait_next != NULL) t->wait_next->wait_previous = t->wait_previous;
     t->wait_previous = t->wait_next = NULL;
-    if (t->wait_fd >= 0) {
-        (void)epoll_ctl(kush_epoll, EPOLL_CTL_DEL, t->wait_fd, NULL);
-        (void)close(t->wait_fd);
-        t->wait_fd = -1;
-    }
+    /* The task removes its descriptor copy itself when it runs again. */
     t->waiting_io = 0;
     t->reply = (uint64_t)result;
     t->state = KUSH_READY;
@@ -3920,7 +3916,9 @@ static void kush_reactor_poll(int block) {
     if (kush_epoll >= 0) count = epoll_wait(kush_epoll, events, 64, timeout);
     else if (timeout != 0) (void)poll(NULL, 0, timeout);
     for (int i = 0; i < count; ++i) {
-        KushTask *t = kush_task_lookup(events[i].data.u64);
+        /* Tagged with the waiting task's slot (kush_sys_wait_ready). */
+        uint64_t slot = events[i].data.u64;
+        KushTask *t = slot < (uint64_t)kush_task_count ? kush_tasks[slot] : NULL;
         /* EPOLLIN, EPOLLOUT, EPOLLERR and EPOLLHUP have poll(2)'s values. */
         if (t != NULL && t->waiting_io) kush_reactor_wake(t, (int64_t)(events[i].events & 0x1f));
     }
@@ -3955,7 +3953,7 @@ enum {
     KUSH_ASK_YIELD = 1,  /* queue me behind the ready tasks */
     KUSH_ASK_JOIN = 2,   /* wake me when task `slot` finishes */
     KUSH_ASK_CANCEL = 3, /* cancel task `slot` and its descendants */
-    KUSH_ASK_WAIT = 4,   /* wait for my wait_fd/wait_events/wait_timeout */
+    KUSH_ASK_WAIT = 4,   /* wait for my descriptor (registered) and wait_timeout */
     KUSH_ASK_FINISH = 5, /* I finished; never resumed */
     KUSH_ASK_EXIT = 6,   /* the root's end: free the policy's state, return */
 };
@@ -3995,7 +3993,8 @@ int64_t kush_sched_switch(int64_t slot) {
 }
 /* The next task `slot` spawned since its last request, times 2, plus 1 when
    more follow; -1 for none. One call per child, none to learn the list
-   ended. */
+   ended. (Two children per call made the Kush loop's spawn and join slower
+   on Cranelift than the call it saved.) */
 int64_t kush_sched_spawned(int64_t slot) {
     KushTask *t = kush_tasks[slot];
     KushTask *child = t->spawned_first;
@@ -4026,33 +4025,18 @@ int64_t kush_sched_cancelled(int64_t slot) { return kush_tasks[slot]->cancelled 
 int64_t kush_sched_finished(int64_t slot) { return kush_tasks[slot]->state == KUSH_FINISHED; }
 /* The reply task `slot` reads when it next runs. */
 void kush_sched_reply(int64_t slot, int64_t reply) { kush_tasks[slot]->reply = (uint64_t)reply; }
-/* A WAIT request's descriptor (-1 for none), events and timeout. */
-int64_t kush_sched_wait_fd(int64_t slot) { return kush_tasks[slot]->wait_target; }
-int64_t kush_sched_wait_events(int64_t slot) { return kush_tasks[slot]->wait_events; }
-int64_t kush_sched_wait_timeout(int64_t slot) { return kush_tasks[slot]->wait_timeout; }
-/* Register a WAIT: the task's own duplicate of the descriptor in the epoll
-   set. 0, or the errno. */
-static int kush_policy_wait(KushTask *t) {
-    t->wait_fd = -1;
-    if (t->wait_target >= 0) {
-        if (kush_epoll < 0) {
-            kush_epoll = epoll_create1(EPOLL_CLOEXEC);
-            if (kush_epoll < 0) return errno;
-        }
-        /* A private duplicate, so several tasks can wait on one socket. */
-        int copy = fcntl((int)t->wait_target, F_DUPFD_CLOEXEC, 0);
-        if (copy < 0) return errno;
-        struct epoll_event wanted;
-        memset(&wanted, 0, sizeof(wanted));
-        wanted.events = ((uint32_t)t->wait_events & (EPOLLIN | EPOLLOUT)) | EPOLLONESHOT;
-        wanted.data.u64 = t->handle;
-        if (epoll_ctl(kush_epoll, EPOLL_CTL_ADD, copy, &wanted) != 0) {
-            int code = errno;
-            (void)close(copy);
-            return code;
-        }
-        t->wait_fd = copy;
-    }
+/* A WAIT request: its timeout plus 1 (0 waits forever) times 2, plus 1 when
+   the wait is shielded from cancellation. */
+int64_t kush_sched_wait(int64_t slot) {
+    KushTask *t = kush_tasks[slot];
+    return (t->wait_timeout + 1) * 2 + (t->wait_shielded != 0);
+}
+/* The thread's epoll set, where waiting tasks registered their descriptor
+   copies tagged with their slot (-1 before the first wait). */
+int64_t kush_sched_epoll(void) { return kush_epoll; }
+/* Park a WAIT on the waiting list with its deadline (the task registered
+   its descriptor already). */
+static void kush_policy_wait(KushTask *t) {
     int64_t now = kush_host_now_ms();
     t->wait_deadline = t->wait_timeout < 0 ? -1 : (now < 0 ? 0 : now + t->wait_timeout);
     t->waiting_io = 1;
@@ -4060,7 +4044,6 @@ static int kush_policy_wait(KushTask *t) {
     t->wait_next = kush_waiting;
     if (kush_waiting != NULL) kush_waiting->wait_previous = t;
     kush_waiting = t;
-    return 0;
 }
 static void kush_policy_loop(void) {
     /* The request that started the scheduler. */
@@ -4089,14 +4072,10 @@ static void kush_policy_loop(void) {
             if (!target->joined && target->state != KUSH_FINISHED) kush_task_request_cancel(target);
             next = (int64_t)slot;
             break;
-        case KUSH_ASK_WAIT: {
-            int code = t->cancelled && !t->wait_shielded ? ECANCELED : kush_policy_wait(t);
-            if (code != 0) {
-                next = (int64_t)slot;
-                t->reply = (uint64_t)-(int64_t)code;
-            }
+        case KUSH_ASK_WAIT:
+            /* The task refused a cancelled wait before asking. */
+            kush_policy_wait(t);
             break;
-        }
         case KUSH_ASK_FINISH:
             if (t->waiter != NULL) {
                 t->waiter->state = KUSH_READY;
@@ -4334,11 +4313,36 @@ int64_t kush_sys_wait_ready(int64_t fd, int64_t events, int64_t timeout_ms, int6
     if (timeout_ms < -1 || timeout_ms > INT32_MAX) return EINVAL;
     kush_task_init();
     KushTask *t = kush_current;
-    t->wait_shielded = (events & 256) != 0;
-    t->wait_target = fd < 0 ? -1 : fd;
-    t->wait_events = events;
+    int shielded = (events & 256) != 0;
+    if (t->cancelled && !shielded) return ECANCELED;
+    /* The epoll set exists from the first wait on, timers included, so the
+       scheduler can always sleep in it. */
+    if (kush_epoll < 0) {
+        kush_epoll = epoll_create1(EPOLL_CLOEXEC);
+        if (kush_epoll < 0) return errno;
+    }
+    int copy = -1;
+    if (fd >= 0) {
+        /* A private duplicate, so several tasks can wait on one socket. */
+        copy = fcntl((int)fd, F_DUPFD_CLOEXEC, 0);
+        if (copy < 0) return errno;
+        struct epoll_event wanted;
+        memset(&wanted, 0, sizeof(wanted));
+        wanted.events = ((uint32_t)events & (EPOLLIN | EPOLLOUT)) | EPOLLONESHOT;
+        wanted.data.u64 = t->id;
+        if (epoll_ctl(kush_epoll, EPOLL_CTL_ADD, copy, &wanted) != 0) {
+            int code = errno;
+            (void)close(copy);
+            return code;
+        }
+    }
+    t->wait_shielded = shielded;
     t->wait_timeout = timeout_ms;
     int64_t result = (int64_t)kush_task_ask(KUSH_ASK_WAIT, t->id);
+    if (copy >= 0) {
+        (void)epoll_ctl(kush_epoll, EPOLL_CTL_DEL, copy, NULL);
+        (void)close(copy);
+    }
     if (result < 0) return -result;
     *out = result;
     return 0;
