@@ -3408,11 +3408,12 @@ struct KushTask {
     void (*drop)(void *);
     int state, cancelled, joined, completed, preserve;
     KushTask *waiter;
-    /* TASKS-SWITCH: the scheduler's reply to this task's last request, and
-       the tasks it spawned since then (the scheduler takes them, in order,
-       at its next request). */
+    /* TASKS-SWITCH: the scheduler's reply to this task's last request; its
+       place in the thread's spawn FIFO until it first runs; and how many
+       tasks it spawned since its last request. */
     uint64_t reply;
-    KushTask *spawned_first, *spawned_last, *spawned_next;
+    KushTask *spawned_next;
+    uint64_t spawned_count;
     /* The parent scope frame that lists this task, and its neighbours in
        that frame's list of unjoined children (in spawn order). */
     KushTask *parent, *previous_sibling, *next_sibling;
@@ -3942,13 +3943,15 @@ static void kush_task_request_cancel(KushTask *t) {
    Task code keeps the mechanism (stacks, results, scopes, handlers, catch
    depths) and asks the scheduler, which keeps the policy (the ready queue,
    join waiters, cancellation, the reactor), for everything else with one
-   word: the kind in the low 3 bits, bit 3 set when the task spawned since
-   its last request, and a task slot from bit 4. The scheduler
-   answers with one word, the task's `reply`. Spawning does not switch: the
-   new task goes on its parent's spawned list, and the scheduler queues the
-   list, in order, at the parent's next request, which is where a direct
-   push would have put it (nothing else is queued while the parent runs).
-   kush_policy_loop is the policy in C. */
+   word: the kind in bits 0-2, bit 3 set when the task spawned since its
+   last request (kush_sched_spawned_count says how many), a task slot in
+   bits 4-33 (a JOIN's or a CANCEL's target, else the asking task) and the
+   asking task in bits 34-63. The scheduler answers with one word, the
+   task's `reply`. Spawning does not switch: the new task goes on the
+   thread's spawn FIFO, and the scheduler queues the count at the parent's
+   next request, which is where direct pushes would have put them (nothing
+   else is queued while the parent runs); kush_sched_switch_spawned runs
+   the next task of the FIFO. kush_policy_loop is the policy in C. */
 enum {
     KUSH_ASK_YIELD = 1,  /* queue me behind the ready tasks */
     KUSH_ASK_JOIN = 2,   /* wake me when task `slot` finishes */
@@ -3958,6 +3961,8 @@ enum {
     KUSH_ASK_EXIT = 6,   /* the root's end: free the policy's state, return */
 };
 static KUSH_TLS uint64_t kush_ask_word;
+/* The tasks spawned on this thread that have not run yet, in spawn order. */
+static KUSH_TLS KushTask *kush_spawn_head = NULL, *kush_spawn_tail = NULL;
 /* Whether this thread's scheduler stack has run (it then has state to free). */
 static KUSH_TLS int kush_scheduler_started = 0;
 /* std.sched's policy loop, `(slot, word) -> Unit`, when the program installs
@@ -3971,7 +3976,7 @@ void kush_sched_install(uint64_t loop) {
    scheduler with `word`; its reply. */
 static uint64_t kush_task_ask(int kind, uint64_t slot) {
     KushTask *t = kush_current;
-    uint64_t word = (slot << 4) | (t->spawned_first != NULL ? 8u : 0u) | (uint64_t)kind;
+    uint64_t word = (uint64_t)kind | (t->spawned_count != 0 ? 8u : 0u) | (slot << 4) | (t->id << 34);
     /* The scheduler's first run reads it here; later ones get it from the
        switch. */
     kush_ask_word = word;
@@ -3991,18 +3996,29 @@ int64_t kush_sched_switch(int64_t slot) {
     /* A tail call: the task's next request returns from here directly. */
     return (int64_t)kush_context_switch_word(&kush_scheduler_context, &t->context, 0);
 }
-/* The next task `slot` spawned since its last request, times 2, plus 1 when
-   more follow; -1 for none. One call per child, none to learn the list
-   ended. (Two children per call made the Kush loop's spawn and join slower
-   on Cranelift than the call it saved.) */
-int64_t kush_sched_spawned(int64_t slot) {
+/* How many tasks `slot` spawned since its last request; asked once per
+   request with bit 3, it starts the count over. */
+int64_t kush_sched_spawned_count(int64_t slot) {
     KushTask *t = kush_tasks[slot];
-    KushTask *child = t->spawned_first;
-    if (child == NULL) return -1;
-    t->spawned_first = child->spawned_next;
-    if (t->spawned_first == NULL) t->spawned_last = NULL;
-    child->spawned_next = NULL;
-    return (int64_t)child->id * 2 + (t->spawned_first != NULL);
+    uint64_t count = t->spawned_count;
+    t->spawned_count = 0;
+    return (int64_t)count;
+}
+/* The next task of the spawn FIFO, taken off it. */
+static inline KushTask *kush_spawn_pop(void) {
+    KushTask *t = kush_spawn_head;
+    kush_spawn_head = t->spawned_next;
+    if (kush_spawn_head == NULL) kush_spawn_tail = NULL;
+    t->spawned_next = NULL;
+    return t;
+}
+/* Run the next task of the spawn FIFO until its next request, which this
+   returns (its bits 34-63 name the task): one call per spawned task. */
+int64_t kush_sched_switch_spawned(void) {
+    KushTask *t = kush_spawn_pop();
+    t->state = KUSH_RUNNING;
+    kush_current = t;
+    return (int64_t)kush_context_switch_word(&kush_scheduler_context, &t->context, 0);
 }
 /* The unjoined child of `parent` that follows `after` (-1: the first), in
    the order cancellation visits them: by scope, then by spawn; -1 at the
@@ -4051,14 +4067,12 @@ static void kush_policy_loop(void) {
     uint64_t word = kush_ask_word;
     for (;;) {
         KushTask *t = kush_tasks[slot];
-        for (int64_t more = (word & 8) != 0; more;) {
-            int64_t next = kush_sched_spawned((int64_t)slot);
-            kush_ready_push(kush_tasks[next >> 1]);
-            more = next & 1;
-        }
+        if (word & 8)
+            for (int64_t spawned = kush_sched_spawned_count((int64_t)slot); spawned > 0; --spawned)
+                kush_ready_push(kush_spawn_pop());
         /* A task that goes on at once. */
         int64_t next = -1;
-        KushTask *target = kush_tasks[word >> 4];
+        KushTask *target = kush_tasks[(word >> 4) & 0x3fffffff];
         switch (word & 7) {
         case KUSH_ASK_YIELD:
             t->state = KUSH_READY;
@@ -4161,9 +4175,10 @@ uint64_t kush_task_spawn(uint64_t wrapper, uint64_t code, uint64_t env,
     /* A task reaches its handlers through the cells its body captured
        (FND-HANDLERS-ONE-DELETE, decision D3): no frame is copied. The
        scheduler queues it at the parent's next request. */
-    if (kush_current->spawned_last != NULL) kush_current->spawned_last->spawned_next = t;
-    else kush_current->spawned_first = t;
-    kush_current->spawned_last = t;
+    if (kush_spawn_tail != NULL) kush_spawn_tail->spawned_next = t;
+    else kush_spawn_head = t;
+    kush_spawn_tail = t;
+    kush_current->spawned_count += 1;
     int depth = kush_current->scope_depth - 1;
     t->parent = kush_current; t->parent_depth = depth;
     t->previous_sibling = kush_current->scope_last[depth];
@@ -4298,6 +4313,7 @@ static void kush_task_finish(void) {
     kush_stack_cache_drain();
     if (kush_epoll >= 0) { (void)close(kush_epoll); kush_epoll = -1; }
     kush_waiting = NULL;
+    kush_spawn_head = kush_spawn_tail = NULL;
     kush_initialized = 0;
     kush_current = NULL;
     kush_task_count = 0;

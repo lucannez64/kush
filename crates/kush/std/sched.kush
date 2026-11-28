@@ -609,7 +609,8 @@ fn push_free(free: Vec<i64>, count: i64, slot: i64) -> Vec<i64> ! {alloc} {
 
 foreign "kush_sched_switch" fn task_switch(slot: i64) -> i64 ! {io};
 foreign "kush_sched_reply" fn task_reply(slot: i64, reply: i64) -> Unit ! {io};
-foreign "kush_sched_spawned" fn task_spawned(slot: i64) -> i64 ! {io};
+foreign "kush_sched_spawned_count" fn task_spawned_count(slot: i64) -> i64 ! {io};
+foreign "kush_sched_switch_spawned" fn task_switch_spawned() -> i64 ! {io};
 foreign "kush_sched_child" fn task_child(parent: i64, after: i64) -> i64 ! {io};
 foreign "kush_sched_finished" fn task_finished(slot: i64) -> i64 ! {io};
 foreign "kush_sched_mark_cancelled" fn task_mark_cancelled(slot: i64) -> Unit ! {io};
@@ -678,28 +679,23 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
     let mut slot = first;
     let mut word = word;
     loop {
-        // The tasks `slot` spawned since its last request, in order. A
-        // reused slot needs no reset: its waiter is -1 again once its task
-        // finished, and it waits no more.
-        let mut more = (word & 8) != 0;
-        while more {
-            let next = task_spawned(slot);
-            let child = next >> 1;
-            more = (next & 1) != 0;
-            while Vec.len(&waiters) <= child {
-                waiters = Vec.push(waiters, -1);
-                cold = push_slot(cold);
-            }
+        // The tasks `slot` spawned since its last request, in order, as one
+        // entry: -n stands for the next n tasks of the runtime's spawn FIFO
+        // (kush_sched_switch_spawned runs them), so a batch of spawns costs
+        // one call, not one per task.
+        if (word & 8) != 0 {
+            let spawned = task_spawned_count(slot);
             if count > mask {
                 ready = ring_grow(ready, head);
                 mask = Vec.len(&ready) - 1;
             }
-            ready = Vec.set(ready, Int.wrapping_add::<i64>(head, count) & mask, child);
+            ready = Vec.set(ready, Int.wrapping_add::<i64>(head, count) & mask, -spawned);
             count = Int.wrapping_add::<i64>(count, 1);
         }
         let kind = word & 7;
-        let target = word >> 4;
-        // A task that goes on at once (-1: the next ready one).
+        let target = (word >> 4) & 1073741823;
+        // A task that goes on at once (-1: the next ready one; -2: the
+        // next task of the spawn FIFO).
         let mut next = -1;
         // The most frequent requests first: every task finishes once.
         if kind == 5 {
@@ -715,7 +711,12 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                 count = Int.wrapping_add::<i64>(count, 1);
             }
         } else if kind == 2 {
-            // Join: a task asks only for one that has not finished.
+            // Join: a task asks only for one that has not finished, which
+            // may not have run yet.
+            while Vec.len(&waiters) <= target {
+                waiters = Vec.push(waiters, -1);
+                cold = push_slot(cold);
+            }
             waiters = Vec.set(waiters, target, slot);
         } else if kind == 1 {
             // Yield. Only a wait reads its reply, so none is set here.
@@ -736,7 +737,8 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                 let task = Vec.get(&pending, top);
                 if task_finished(task) == 0 {
                     task_mark_cancelled(task);
-                    if Vec.get(&cold, cold_slot(task, 0)) == 1 {
+                    // A task that never ran has no cold words, and does not wait.
+                    if cold_slot(task, 0) < Vec.len(&cold) && Vec.get(&cold, cold_slot(task, 0)) == 1 {
                         cold = end_slot_wait(cold, task);
                         task_reply(task, -sys.ECANCELED());
                         ready = ring_push(ready, head, count, task);
@@ -789,7 +791,7 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
         } else {
             panic();
         }
-        while next < 0 {
+        while next == -1 {
             let mut poll = false;
             if waiting > 0 {
                 if count == 0 {
@@ -887,15 +889,31 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
             if count > 0 {
                 // Only ready tasks are queued.
                 let task = Vec.get(&ready, head);
-                head = Int.wrapping_add::<i64>(head, 1) & mask;
-                count = Int.wrapping_sub::<i64>(count, 1);
-                next = task;
+                if task < -1 {
+                    // One of several spawned tasks: the rest stay first.
+                    ready = Vec.set(ready, head, task + 1);
+                } else {
+                    head = Int.wrapping_add::<i64>(head, 1) & mask;
+                    count = Int.wrapping_sub::<i64>(count, 1);
+                }
+                next = if task < 0 { -2 } else { task };
             } else if waiting == 0 {
                 // Every task waits for another: nothing can run again.
                 panic();
             }
         }
-        slot = next;
-        word = task_switch(slot);
+        if next >= 0 {
+            slot = next;
+            word = task_switch(slot);
+        } else {
+            // The request names the spawned task that ran (bits 34-63); one
+            // seen for the first time gets its state.
+            word = task_switch_spawned();
+            slot = (word >> 34) & 1073741823;
+            while Vec.len(&waiters) <= slot {
+                waiters = Vec.push(waiters, -1);
+                cold = push_slot(cold);
+            }
+        }
     }
 }

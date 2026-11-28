@@ -2577,6 +2577,39 @@ fn lower(
             for (_, function) in context.func.dfg.ext_funcs.iter_mut() {
                 function.colocated = false;
             }
+        } else {
+            // STD-SCHED-FAST: the C runtime (`kush_*`) is always linked into
+            // the same image or static library as the program, so a call to
+            // it is a direct 32-bit relative call instead of one through the
+            // GOT, which costs a load and an indirect branch. Other imports
+            // (foreign libraries) may live in a shared object and keep the
+            // GOT.
+            let runtime = context
+                .func
+                .dfg
+                .ext_funcs
+                .iter()
+                .filter_map(|(key, function)| {
+                    let ir::ExternalName::User(reference) = function.name else {
+                        return None;
+                    };
+                    let user = &context.func.params.user_named_funcs()[reference];
+                    let declaration = (user.namespace == 0).then(|| {
+                        module
+                            .declarations()
+                            .get_function_decl(FuncId::from_u32(user.index))
+                    })?;
+                    (declaration.linkage == Linkage::Import
+                        && declaration
+                            .name
+                            .as_deref()
+                            .is_some_and(|name| name.starts_with("kush_")))
+                    .then_some(key)
+                })
+                .collect::<Vec<_>>();
+            for key in runtime {
+                context.func.dfg.ext_funcs[key].colocated = true;
+            }
         }
         let dump_clif = CLIF_DUMP.with(|dump| dump.borrow().is_some());
         if inline_calls {

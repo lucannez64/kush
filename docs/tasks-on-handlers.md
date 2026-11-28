@@ -382,7 +382,8 @@ in three steps:
   are in the task), FINISH, and EXIT at the root's end. The reply is one
   word (a wait's events, or minus the errno). A spawn does not switch: the
   child goes on the parent's spawned list, which the scheduler queues at
-  the parent's next request, where a direct push would have put it.
+  the parent's next request, where a direct push would have put it (since
+  STD-SCHED-FAST a per-thread spawn FIFO, see below).
   Switching from any stack of the task, nested fibers included, to the
   scheduler is D3, as before. The C policy is `kush_policy_loop`.
 - What it cost (benchmarks/tasks, LLVM): a yield stays 31 ns, a spawn and
@@ -394,7 +395,7 @@ in three steps:
   cancellation depth first in spawn order (`kush_sched_child` walks the C
   scope lists), and expired deadlines woken newest wait first, as the C
   reactor's list does. It reaches the mechanism through std-only foreign
-  calls (`kush_sched_switch`, `kush_sched_spawned`, ...). With
+  calls (`kush_sched_switch`, `kush_sched_switch_spawned`, ...). With
   `KUSH_TASK_SCHEDULER=std`, a program that checks and uses tasks is
   checked again with std.sched loaded (`Program::with_std_module`); fibers
   in a std.sched nobody imports do not count as the program using tasks.
@@ -443,7 +444,8 @@ benchmarks/tasks):
   made one call per event and one more to find none (echo 15.7 to 15.0
   µs).
 - `kush_sched_spawned` returns the child times 2 plus a "more follow" bit,
-  so a spawn costs one call, not two.
+  so a spawn costs one call, not two (since replaced by the spawn FIFO,
+  below).
 - The yield, spawn and join paths touch only the ring and the join waiters:
   replies are set in the task by `kush_sched_reply` (only a wait reads
   one), whether a task finished or was cancelled is the C task's, and the
@@ -477,8 +479,32 @@ slower. What closed it:
 User-space cycles, Kush loop against the C policy (perf stat, three runs
 each, 2026-11-28): LLVM yield -6%, spawn and join -9%, scope join +1%,
 echo -9%; Cranelift yield 0%, spawn and join -7%, scope join +3%, echo -2%.
-The scope join drains 64 children per request with one call each; that is
-what is left.
+The scope join drained 64 children per request with one call each.
+
+What closed the scope join (2026-11-29, measured on hirew with tsar-bomba
+off; minimum user cycles of five interleaved runs):
+
+- Spawned tasks go on one per-thread spawn FIFO in C, and a request says
+  only that its task spawned (bit 3; `kush_sched_spawned_count` gives how
+  many). The ring holds one entry, -n, for the next n tasks of the FIFO,
+  and `kush_sched_switch_spawned` runs the next one: a batch of spawns
+  costs one call, and each spawned task one switch, as any task. The asking
+  task is in bits 34-63 of every request, so after such a switch the loop
+  learns which task ran from its request; a task seen for the first time
+  (or a join's target that has not run) gets its per-slot state then.
+- Cranelift calls the C runtime (`kush_*` imports) directly instead of
+  through the GOT (a load and an indirect branch per call), since the
+  runtime is always linked into the same image or static library. Other
+  imports keep the GOT.
+- Tried and dropped: a protocol putting the asking task and the spawn
+  count in two 30-bit fields of every request (its decoding cost Cranelift
+  7 to 9 cycles per yield), and keeping the waiting count and the ring
+  mask in memory (no gain on Cranelift).
+
+Result, Kush loop against the C policy: LLVM yield -2.4%, spawn and join
+-8.9%, scope join -5.8%, echo -9.9%; Cranelift yield -2.0%, spawn and join
+-4.0%, scope join -0.5%, echo -0.6% (15 runs; the minimum 110.9M against
+111.6M cycles).
 
 ## 8. Decisions (user, 2026-11-27)
 
