@@ -410,9 +410,12 @@ in three steps:
   `std_sched::builtin_tasks_run_on_the_kush_scheduler` runs task programs
   both ways in the normal suite.
 - The loop is not within T5 yet (LLVM; Cranelift in parentheses): a yield
-  37 ns against 31 (40 against 29), a spawn and join 126 against 90 (183
-  against 90), a scope join 95 against 82, the echo 15.6 against 14.9 µs.
-  Step 3 waits for that.
+  36 ns against 31 (39 against 29), a spawn and join 118 against 90 (127
+  against 90), a scope join 96 against 82, the echo 15.6 against 14.9 µs.
+  Bit 3 of a request says whether the task spawned, so the loop asks for
+  spawned tasks only then (it was 126 and 183 ns before); a yield sets no
+  reply. Listing `kush_sched_switch` for LLVM's runtime inlining did not
+  inline it. Step 3 waits for the budget.
 
 ## 8. Decisions (user, 2026-11-27)
 

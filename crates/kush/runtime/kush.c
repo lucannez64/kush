@@ -3904,7 +3904,8 @@ static void kush_task_request_cancel(KushTask *t) {
    Task code keeps the mechanism (stacks, results, scopes, handlers, catch
    depths) and asks the scheduler, which keeps the policy (the ready queue,
    join waiters, cancellation, the reactor), for everything else with one
-   word: the kind in the low 3 bits and a task slot above. The scheduler
+   word: the kind in the low 3 bits, bit 3 set when the task spawned since
+   its last request, and a task slot from bit 4. The scheduler
    answers with one word, the task's `reply`. Spawning does not switch: the
    new task goes on its parent's spawned list, and the scheduler queues the
    list, in order, at the parent's next request, which is where a direct
@@ -3932,7 +3933,7 @@ void kush_sched_install(uint64_t loop) {
    scheduler with `word`; its reply. */
 static uint64_t kush_task_ask(int kind, uint64_t slot) {
     KushTask *t = kush_current;
-    kush_ask_word = (slot << 3) | (uint64_t)kind;
+    kush_ask_word = (slot << 4) | (t->spawned_first != NULL ? 8u : 0u) | (uint64_t)kind;
     kush_context_switch(&t->context, &kush_scheduler_context);
     return t->reply;
 }
@@ -4018,12 +4019,13 @@ static void kush_policy_loop(void) {
     uint64_t word = kush_ask_word;
     for (;;) {
         KushTask *t = kush_tasks[slot];
-        for (int64_t child; (child = kush_sched_spawned((int64_t)slot)) >= 0;)
-            kush_ready_push(kush_tasks[child]);
+        if (word & 8)
+            for (int64_t child; (child = kush_sched_spawned((int64_t)slot)) >= 0;)
+                kush_ready_push(kush_tasks[child]);
         /* A task that goes on at once, with its reply. */
         int64_t next = -1;
         uint64_t reply = 0;
-        KushTask *target = kush_tasks[word >> 3];
+        KushTask *target = kush_tasks[word >> 4];
         switch (word & 7) {
         case KUSH_ASK_YIELD:
             t->state = KUSH_READY;

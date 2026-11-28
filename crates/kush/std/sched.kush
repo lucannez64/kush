@@ -599,7 +599,8 @@ fn push_free(free: Vec<i64>, count: i64, slot: i64) -> Vec<i64> ! {alloc} {
 // ---- The scheduler of the built-in tasks (TASKS-SWITCH) ------------------
 // `Task.*` runs on the C runtime's task mechanism: stacks, results, scopes,
 // handlers. A task asks the scheduler for the rest with one word, the kind
-// in the low 3 bits and a task slot above, and gets one word back
+// in the low 3 bits, bit 3 when it spawned since its last request, and a
+// task slot from bit 4, and gets one word back
 // (runtime/kush.c, "the scheduler protocol"). `task_loop` is that
 // scheduler, with the rules of kush_policy_loop: the program installs it at
 // its start, and the runtime runs it on each thread's scheduler stack.
@@ -650,7 +651,7 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
     let mut running = true;
     while running {
         // The tasks `slot` spawned since its last request, in order.
-        let mut child = task_spawned(slot);
+        let mut child = if (word & 8) != 0 { task_spawned(slot) } else { -1 };
         while child >= 0 {
             while known <= child {
                 states = Vec.push(states, 0);
@@ -677,13 +678,12 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
             child = task_spawned(slot);
         }
         let kind = word & 7;
-        let target = word >> 3;
+        let target = word >> 4;
         // A task that goes on at once (-1: the next ready one), and its reply.
         let mut next = -1;
         let mut reply = 0;
         if kind == 1 {
-            // Yield.
-            replies = Vec.set(replies, slot, 0);
+            // Yield. Only a wait reads its reply, so none is set here.
             if count == Vec.len(&ready) {
                 ready = ring_grow(ready, head);
             }
@@ -795,7 +795,6 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
             if waiter >= 0 {
                 waiters = Vec.set(waiters, slot, -1);
                 states = Vec.set(states, waiter, 1);
-                replies = Vec.set(replies, waiter, 0);
                 if count == Vec.len(&ready) {
                     ready = ring_grow(ready, head);
                 }
@@ -903,13 +902,12 @@ fn task_loop(first: i64, word: i64) -> Unit ! {io, alloc} {
                 }
             }
             if count > 0 {
+                // Only ready tasks are queued.
                 let task = Vec.get(&ready, head);
                 head = (head + 1) & (Vec.len(&ready) - 1);
                 count = count - 1;
-                if Vec.get(&states, task) != 4 {
-                    next = task;
-                    reply = Vec.get(&replies, task);
-                }
+                next = task;
+                reply = Vec.get(&replies, task);
             } else if waiting == 0 {
                 // Every task waits for another: nothing can run again.
                 panic();
