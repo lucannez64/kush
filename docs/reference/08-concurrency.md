@@ -1,7 +1,8 @@
 # 8. Concurrency
 
-Planned change (decided, FND-TASKS-ON-HANDLERS): tasks move to a std library
-built on effect handlers, and `suspend` becomes a handled effect.
+Natively, the built-in tasks are scheduled by `std.sched`, a scheduler written
+in Kush (FND-TASKS-ON-HANDLERS); the forms below and `suspend`, a built-in
+effect, are unchanged.
 
 ## Structured tasks
 
