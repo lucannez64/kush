@@ -43,6 +43,12 @@ impl Shapes for Interner<'_, '_> {
                     && layout.dynamic_array.is_none();
                 plain.then(|| (Head::Nominal(layout.definition), layout.arguments.clone()))
             }
+            Type::Fn(id) | Type::Once(id) => {
+                let function = &self.types.function_types[id];
+                let mut parts = function.parameters.clone();
+                parts.push(function.result);
+                Some((Head::Arrow(function.parameters.len()), parts))
+            }
             _ => None,
         }
     }
@@ -131,8 +137,10 @@ impl Checker<'_, '_> {
                 types: self.types,
                 span,
             };
+            // A variable bound to an arrow is not rebuilt here (its row and
+            // kind are not known); it stays with the ordinary path.
             let Ok(ty) = solver.zonk(ty, &mut interner) else {
-                return;
+                continue;
             };
             if !bindable(ty) {
                 continue;
@@ -199,6 +207,21 @@ impl Checker<'_, '_> {
                     .collect::<Option<Vec<_>>>()?;
                 Some(IType::App(Head::Tuple(items.len()), items))
             }
+            // FND-INFER-LAMBDAS: an arrow's parameters and result; its row,
+            // grades and callable kind stay with the ordinary path.
+            ast::TypeKind::Function {
+                lifetimes,
+                parameters,
+                result,
+                ..
+            } if lifetimes.is_empty() => {
+                let mut parts = parameters
+                    .iter()
+                    .map(|parameter| self.pattern_shape(split_grade(&parameter.ty).0, vars, subst))
+                    .collect::<Option<Vec<_>>>()?;
+                parts.push(self.pattern_shape(split_grade(result).0, vars, subst)?);
+                Some(IType::App(Head::Arrow(parameters.len()), parts))
+            }
             _ => None,
         }
     }
@@ -235,6 +258,28 @@ impl Checker<'_, '_> {
                     .map(|item| self.value_shape(item, solver))
                     .collect::<Option<Vec<_>>>()?;
                 Some(IType::App(Head::Tuple(items.len()), items))
+            }
+            // FND-INFER-LAMBDAS: a lambda's written parameter and result
+            // types, and a fresh variable for each one it omits. A graded
+            // parameter is left to the ordinary path.
+            ast::ExprKind::Lambda(lambda) => {
+                let mut annotated = |ty: &ast::Type, solver: &mut Solver| -> Option<IType> {
+                    let (ty, grade) = split_grade(ty);
+                    if grade.is_some() {
+                        return None;
+                    }
+                    if matches!(ty.kind, ast::TypeKind::Infer) {
+                        return Some(solver.fresh());
+                    }
+                    let ty = self.ty(ty).ok()?;
+                    self.types.full(ty, value.span).ok().map(IType::Known)
+                };
+                let mut parts = Vec::new();
+                for parameter in &lambda.parameters {
+                    parts.push(annotated(&parameter.ty, solver)?);
+                }
+                parts.push(annotated(&lambda.result, solver)?);
+                Some(IType::App(Head::Arrow(lambda.parameters.len()), parts))
             }
             ast::ExprKind::Call { callee, arguments } => {
                 if let Some(name) = self.builtin_callee(callee) {

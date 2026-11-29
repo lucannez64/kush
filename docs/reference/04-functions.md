@@ -49,9 +49,13 @@ fn main() -> Unit ! {io} {
 ```
 
 Type arguments are inferred from arguments of matching shape and from the
-expected result type. Numeric literals, locals, generic constructors and
-tuples of these are settled together before any argument is checked, so one of
-them may fix a type argument that an earlier one needs. A literal takes the
+expected result type. These are settled together before any argument is
+checked, so one of them may fix a type argument that an earlier one needs:
+
+- numeric literals, locals and generic constructors, and tuples of these;
+- `Vec.new`, `Vec.push` and `Box.new` calls;
+- lambdas, through their written parameter and result types, as in
+  `over(Opt.None, fn(x: i64) -> i64 ! {} { x })`. A literal takes the
 type the others give, and is `i64` (or `f64`) only when nothing else fixes
 it:
 

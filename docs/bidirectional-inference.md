@@ -182,6 +182,19 @@ turns an owner into a borrow: the head comes from the argument.
      type.
    - `Array.fill` and the `Option`/`Result` helpers were not needed by any
      probe, and stay as they were.
+
+   *As built (INFER-LAMBDAS, narrowed by the user on 2026-11-29):* `Head::Arrow(n)`
+   has the parameter types, then the result.
+   - **What is unified:** a declared `fn(..) -> R` and the decomposed `Fn`
+     and `Once` types unify through it. A lambda argument shapes to its
+     written parameter and result types, with a fresh variable for each it
+     omits, so `over(Opt.None, fn(x: i64) -> i64 ! {} { x })` fixes `T`.
+   - **What is not:** effect rows, grades and the callable kind stay with the
+     ordinary path. A graded lambda parameter is not shaped. A variable bound
+     to a whole arrow is never rebuilt into a `Type`: it is left unfixed,
+     not a failure of the pre-pass.
+   - **Postponement stays:** an unannotated lambda is still checked after the
+     arguments that fix its types.
 2. **INFER-SHAPES**: the shape pass for literals, constructors, records,
    tuples, arrays and generic calls, wired into `infer_inner` where an
    argument's declared type mentions an unsolved variable. **Done when**

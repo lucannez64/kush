@@ -11,6 +11,9 @@ const OPT: &str = r#"
 enum Opt<T> { Some(T), None }
 fn first<T>(o: Opt<T>, d: T) -> T ! {} { match o { Opt.Some(x) => x, Opt.None => d } }
 fn both<T>(a: T, b: T) -> T ! {} { a }
+fn over<T>(o: Opt<T>, f: fn(T) -> T ! {}) -> i64 ! {} { 1 }
+fn apply<T>(o: Opt<T>, f: fn(T) -> T ! {}, x: T) -> T ! {} { f(x) }
+fn make<T>(f: fn() -> T ! {}, o: Opt<T>) -> T ! {} { first(o, f()) }
 "#;
 
 fn agrees(body: &str, expected: i64) {
@@ -133,5 +136,35 @@ fn an_unsolved_element_keeps_todays_diagnostic() {
     rejects(
         "let v = Vec.push(Vec.new(), Vec.new()); 0",
         "cannot infer the element type",
+    );
+}
+
+/// FND-INFER-LAMBDAS: a lambda argument's written types fix type arguments
+/// an earlier argument needs.
+#[test]
+fn an_annotated_lambda_fixes_an_earlier_constructor() {
+    agrees("let r = over(Opt.None, fn(x: i64) -> i64 ! {} { x }); r", 1);
+}
+
+#[test]
+fn a_lambda_result_type_fixes_a_later_constructor() {
+    agrees("let r = make(fn() -> i64 ! {} { 4 }, Opt.None); r", 4);
+}
+
+#[test]
+fn an_unannotated_lambda_takes_the_literal_type() {
+    // The lambda's omitted types are variables: the literal fixes T, and the
+    // constructor before it gets Opt<u8>.
+    agrees(
+        "let b: u8 = 2; let r = apply(Opt.None, fn(x) { x + 1 }, b); Int.convert(r)",
+        3,
+    );
+}
+
+#[test]
+fn a_lambda_alone_still_needs_an_annotation_somewhere() {
+    rejects(
+        "let r = over(Opt.None, fn(x) { x }); 0",
+        "generic constructor needs an expected enum type",
     );
 }

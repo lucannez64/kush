@@ -15,6 +15,11 @@ pub(crate) enum Head {
     Box,
     /// A tuple of this many items.
     Tuple(usize),
+    /// A callable of this many parameters: its arguments are the parameter
+    /// types, then the result (FND-INFER-LAMBDAS). Effect rows, grades and
+    /// the callable kind stay with the ordinary checker, so an arrow is never
+    /// built back into a `Type` here.
+    Arrow(usize),
     /// A record or enum declaration, applied to its type arguments.
     Nominal(BindingId),
 }
