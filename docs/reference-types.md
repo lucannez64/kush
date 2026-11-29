@@ -154,7 +154,9 @@ The design's table differs in these ways:
     reference type. The path is the local, `Deref`, `Field` word range,
     `Index`, `ConstIndex` or `Subrange`.
   - **Storage ends:** at each tree block's end, and on every `break`,
-    `continue` and `return` that leaves the scope.
+    `continue` and `return` that leaves the scope. A `match` arm's bindings
+    end after its body, and at the next arm's start, which is where a failed
+    guard goes.
   - **Suspension points:** the block after each `Suspend`'s handler call,
     with the locals bound inside its suspendable body. A `Suspendable` body
     runs inline.
@@ -162,13 +164,15 @@ The design's table differs in these ways:
   - two-phase borrows (every exclusive borrow is plain `Exclusive` here);
   - `Index`'s `distinct-from` list;
   - region slots on locals, and builtin region signatures.
-- **Not yet covered:** programs that stage code, and storage ends of
-  `match` arm bindings.
+- **Staged programs** are covered: their check MIR is built after their
+  staged declarations are materialized, and for the functions that
+  `Code.compile` generates at run time.
 
 `kush mir FILE --check` prints a check body, then its loans, storage ends
 and suspension points as comments. With `KUSH_CHECK_MIR=1`, every checked
-program builds the check MIR of every function and fails to compile if one
-does not build. The whole suite passes with it on.
+program builds the check MIR of every function, including generated ones,
+and fails to compile if one does not build. The whole suite passes with it
+on.
 
 ## 5. Origins are sets of loans
 

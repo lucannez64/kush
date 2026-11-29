@@ -424,6 +424,39 @@ impl Builder<'_> {
             }
         }
     }
+    /// Open a check-build scope holding `locals` (a match arm's bindings);
+    /// returns the depth to close it at.
+    fn open_scope(&mut self, locals: &[LocalId]) -> usize {
+        let depth = self.check_depth();
+        if let Some(state) = &mut self.check {
+            state.scopes.push(Vec::new());
+        }
+        for local in locals {
+            self.note_scope_local(*local);
+        }
+        depth
+    }
+    fn close_scope(&mut self, depth: usize) {
+        if let Some(state) = &mut self.check {
+            state.scopes.truncate(depth);
+        }
+    }
+    /// The storage of `locals` ends here.
+    fn dead_here(&mut self, locals: &[LocalId]) {
+        let (Some(block), Some(state)) = (self.current, &mut self.check) else {
+            return;
+        };
+        if locals.is_empty() {
+            return;
+        }
+        let index = self.blocks[block].statements.len();
+        state
+            .info
+            .storage_dead
+            .entry((block, index))
+            .or_default()
+            .extend(locals.iter().rev());
+    }
     /// The storage of the locals of the scopes from `depth` inward ends
     /// here.
     fn end_scopes(&mut self, depth: usize) {
@@ -2575,6 +2608,17 @@ impl Builder<'_> {
             } else {
                 self.new_block()
             };
+            // A check build: the arm's bindings live in its own scope, which
+            // ends after its body, and before the next arm's test when the
+            // guard fails.
+            let bindings = if self.check.is_some() {
+                let mut slots = std::collections::BTreeSet::new();
+                crate::ownership::pattern_bindings(&arm.pattern, &mut slots);
+                slots.into_iter().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let depth = self.open_scope(&bindings);
             self.test(subject, 0, &arm.pattern, next, arm.body.span);
             match borrowed {
                 Some((reference, _)) => {
@@ -2597,7 +2641,9 @@ impl Builder<'_> {
                         self.enter(body);
                     }
                     None => {
+                        self.close_scope(depth);
                         self.enter(next);
+                        self.dead_here(&bindings);
                         continue;
                     }
                 }
@@ -2618,12 +2664,17 @@ impl Builder<'_> {
                 for slot in slots.into_iter().rev() {
                     self.cleanup_resource(self.local_resource(slot), arm.body.span);
                 }
+                self.end_scopes(depth);
                 self.goto_join(&mut join, arm.body.span);
             }
+            self.close_scope(depth);
             if irrefutable {
                 break;
             }
             self.enter(next);
+            if arm.guard.is_some() {
+                self.dead_here(&bindings);
+            }
         }
         if self.current.is_some() {
             // The checker proved the arms exhaustive.

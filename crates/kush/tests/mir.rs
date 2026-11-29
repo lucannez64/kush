@@ -846,3 +846,37 @@ fn the_check_mir_keeps_suspension_points() {
     );
     assert!(!lowered.contains("// suspend"), "{lowered}");
 }
+
+#[test]
+fn a_match_arm_binding_ends_with_its_arm() {
+    let text = check_text(
+        "enum E { A(i64), B }
+        fn f(e: E) -> i64 ! {} {
+            match e { E.A(n) if n > 0 => n, E.A(m) => 0 - m, E.B => 0 }
+        }
+        fn main() -> i64 ! {} { f(E.A(3)) }",
+    );
+    let f = text
+        .split("// function")
+        .find(|part| part.contains("fn \"f\""))
+        .unwrap_or_else(|| panic!("{text}"));
+    let dead = check_lines(f)
+        .into_iter()
+        .filter(|line| line.starts_with("// storage dead"))
+        .collect::<Vec<_>>();
+    // `n` ends after its arm and where its guard fails; `m` after its arm.
+    assert!(dead.len() >= 3, "{f}");
+}
+
+#[test]
+fn a_staged_function_has_a_check_mir() {
+    let text = check_text(
+        "fn make() -> Code<fn(i64) -> i64 ! {}> ! {alloc} {
+            quote fn(x: i64) -> i64 ! {} { x + 1 }
+        }
+        #[staged] fn inc(x: i64) -> i64 ! {} = make();
+        fn main() -> i64 ! {} { inc(4) }",
+    );
+    assert!(text.contains("fn \"inc\""), "{text}");
+    assert!(!text.contains("not lowered"), "{text}");
+}

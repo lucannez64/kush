@@ -980,14 +980,29 @@ pub fn check_dump(program: &Executable) -> String {
     out
 }
 
-/// Build the check MIR of every function (FND-BORROWCK-MIR): the first
-/// function it fails for, with the reason.
-pub(crate) fn check_all(program: &Executable) -> Result<usize, String> {
-    for index in 0..program.functions.len() {
+/// Build the check MIR of every function from `from` on (FND-BORROWCK-MIR):
+/// the first function it fails for, with the reason.
+pub(crate) fn check_all_from(program: &Executable, from: usize) -> Result<usize, String> {
+    for index in from..program.functions.len() {
         build::build_check(program, index)
             .map_err(|reason| format!("fn {}: {reason}", program.functions[index].name))?;
     }
-    Ok(program.functions.len())
+    Ok(program.functions.len() - from)
+}
+
+/// With `KUSH_CHECK_MIR=1`, build the check MIR of the functions from
+/// `from` on, as a compile error when one does not build. Called where the
+/// checker finishes a program and where staging checks generated code.
+pub(crate) fn check_requested(program: &Executable, from: usize) -> Result<(), crate::Diagnostic> {
+    if !std::env::var_os("KUSH_CHECK_MIR").is_some_and(|value| value == "1") {
+        return Ok(());
+    }
+    check_all_from(program, from).map(|_| ()).map_err(|reason| {
+        crate::Diagnostic::new(
+            crate::Span::default(),
+            format!("internal error: the check MIR does not build: {reason}"),
+        )
+    })
 }
 
 /// How many functions [`build`] covers, as `(built, total)`.

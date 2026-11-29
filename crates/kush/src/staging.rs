@@ -368,6 +368,7 @@ pub(crate) fn runtime_compile(program: &ex::Executable, graph: &[u8]) -> Result<
     let entry = instantiate(&mut program, graph, 0, true)?;
     crate::ownership::check_generated(&mut program, from)?;
     crate::grades::check_generated(&program, from)?;
+    crate::mir::check_requested(&program, from)?;
     Ok(CompiledArtifact {
         program: std::sync::Arc::new(program),
         entry,
@@ -846,6 +847,7 @@ fn finish(
     crate::suspend::mark_abort_calls(program)?;
     crate::ownership::check(program)?;
     crate::grades::check(program)?;
+    crate::mir::check_requested(program, 0)?;
     active.remove(&target);
     complete.insert(target);
     Ok(())
