@@ -174,7 +174,22 @@ facts are proved and where certificates are checked.
    inverses, `a + 0 = a`, `0 + a = a`, `-(-a) = a`, `a - a = 0` and
    `a <= a`. Both kernels check the file (it is in the exchange and
    differential corpora). Commutativity, associativity and transitivity of
-   `<=` are left to PROOF-LEMMAS. The translation is PROOF-REFINE-KERNEL.
+   `<=` are left to PROOF-LEMMAS.
+   *Status of the translation* (PROOF-REFINE-KERNEL,
+   `crates/kush/src/refinement_kernel.rs`): each certificate has a kernel
+   statement `Π (x1 .. xk : Integer). ranges → hypotheses → clauses → goal`.
+   - There is one `Integer` per term: a local at a version, a length, or a
+     path.
+   - Each term's machine range is two `Le` hypotheses. An `i64` local gets
+     the `i64` range, which the solver itself never adds.
+   - A constraint `Σ c·x <= b` becomes `Le<add(scale(c, x), ..), b>`.
+   - Disjunctive clauses and goals become `Or`, `And`, `True` and `False`
+     logical data, declared next to the integers.
+
+   `KUSH_PROOF_KERNEL=1` makes the compiler check, for every obligation it
+   proves, that the statement is a type of `Type<0>`. The whole test suite
+   and the examples pass with it. The statement is checked for being a type,
+   not proved: checking the certificate as its proof is FND-PROOF-TRUST.
 2. **Escape hatch**: when the solver fails, the programmer proves a kernel
    lemma (`total fn sq_nonneg(a: Int) -> Le<0, a * a>`) and cites it at the call
    instead of `_`. This fixes the wall in section 2.

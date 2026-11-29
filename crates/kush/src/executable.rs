@@ -2844,6 +2844,17 @@ fn check_program_pass(
             ),
         ));
     }
+    // PROOF-REFINE-KERNEL: with KUSH_PROOF_KERNEL=1, every obligation's kernel
+    // statement must also be a well-formed kernel type.
+    if std::env::var_os("KUSH_PROOF_KERNEL").is_some_and(|value| value == "1")
+        && !functions.certificates.is_empty()
+        && let Err(message) = crate::refinement_kernel::check_statements(&functions.certificates)
+    {
+        return Err(Diagnostic::new(
+            functions.certificates[0].span,
+            format!("internal error: {message}"),
+        ));
+    }
     if keep_checks::keep_proved_checks() {
         keep_checks::restore_checks(&mut functions.bodies);
     }

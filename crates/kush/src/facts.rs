@@ -391,9 +391,28 @@ pub struct Certificate {
     /// A formula goal (PROVE-DISJ). When set, `goal` is unused and the
     /// verifier adds the negation of this formula as clauses itself.
     pub(crate) goal_formula: Option<Dnf>,
+    /// The machine range of each term the certificate mentions, where it is
+    /// known: hypotheses of its kernel statement (PROOF-REFINE-KERNEL). The
+    /// proof does not use them beyond the recorded hypotheses.
+    pub(crate) ranges: Vec<(Term, i128, i128)>,
 }
 
 impl Certificate {
+    /// Every term the certificate's constraints mention, in order.
+    pub(crate) fn terms(&self) -> BTreeSet<Term> {
+        let mut terms = BTreeSet::new();
+        let constraints = self
+            .hypotheses
+            .iter()
+            .chain(std::iter::once(&self.goal))
+            .chain(self.clauses.iter().flatten().flatten())
+            .chain(self.goal_formula.iter().flatten().flatten());
+        for constraint in constraints {
+            terms.extend(constraint.coefficients.keys().copied());
+        }
+        terms.remove(&Term::Zero);
+        terms
+    }
     /// Independently check this certificate without the search that produced
     /// it. Every Farkas combination, cut rounding, and branch split is
     /// re-verified against the recorded hypotheses and the integer negation of
@@ -967,7 +986,7 @@ impl Facts {
             let mut out = Vec::new();
             for constraint in &goal[0] {
                 let proof = self.prove(constraint)?;
-                out.push(Certificate {
+                out.push(self.with_ranges(Certificate {
                     span,
                     obligation: obligation.to_owned(),
                     goal: constraint.clone(),
@@ -975,7 +994,8 @@ impl Facts {
                     hypotheses: self.snapshot(constraint),
                     clauses: Vec::new(),
                     goal_formula: None,
-                });
+                    ranges: Vec::new(),
+                }));
             }
             return Some(out);
         }
@@ -984,7 +1004,7 @@ impl Facts {
         available.extend(negated_goal(goal)?);
         let mut budget = MAX_CASE_NODES;
         let proof = search_cases(&hypotheses, &available, &mut budget)?;
-        Some(vec![Certificate {
+        Some(vec![self.with_ranges(Certificate {
             span,
             obligation: obligation.to_owned(),
             goal: Constraint {
@@ -995,7 +1015,34 @@ impl Facts {
             hypotheses,
             clauses: self.clauses.clone(),
             goal_formula: Some(goal.clone()),
-        }])
+            ranges: Vec::new(),
+        })])
+    }
+    /// Record the machine range of each term of `certificate`: its type's
+    /// range for a local (`i64` ones included), `0..=i64::MAX` for a length,
+    /// and the noted range of a path. A term with no known type gets none.
+    fn with_ranges(&self, mut certificate: Certificate) -> Certificate {
+        let ranges = self.ranges.borrow();
+        let wide = self.wide.borrow();
+        let paths = self.term_ranges.borrow();
+        let i64_range = (i128::from(i64::MIN), i128::from(i64::MAX));
+        certificate.ranges = certificate
+            .terms()
+            .into_iter()
+            .filter_map(|term| {
+                let (low, high) = match term {
+                    Term::Var(slot, _) => ranges
+                        .get(&slot)
+                        .copied()
+                        .or_else(|| wide.contains(&slot).then_some(i64_range))?,
+                    Term::Len(..) => (0, i128::from(i64::MAX)),
+                    Term::Path(_) => *paths.get(&term)?,
+                    Term::Zero => return None,
+                };
+                Some((term, low, high))
+            })
+            .collect();
+        certificate
     }
     /// Facts plus implicit ranges for every term of `goal` and of the
     /// disjunctive facts.
@@ -2962,6 +3009,7 @@ mod tests {
             hypotheses,
             clauses: Vec::new(),
             goal_formula: None,
+            ranges: Vec::new(),
         }
     }
 
@@ -2979,6 +3027,7 @@ mod tests {
             hypotheses,
             clauses: Vec::new(),
             goal_formula: None,
+            ranges: Vec::new(),
         })
     }
 

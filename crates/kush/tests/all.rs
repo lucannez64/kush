@@ -220,6 +220,8 @@ mod proof_obligations;
 mod record_layout;
 #[path = "recursive_lifetimes.rs"]
 mod recursive_lifetimes;
+#[path = "refinement_kernel.rs"]
+mod refinement_kernel;
 #[path = "resolve.rs"]
 mod resolve;
 #[path = "result_grade_inference.rs"]
