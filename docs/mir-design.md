@@ -357,7 +357,7 @@ expressions and lowers the loop body more than once:
 |---|---|---|
 | Upper-bound facts: `i < v.len()` drops the upper bound check of `v[i]` | `Speed` | `upper_bounds`, `slice_out_of_bounds` |
 | Slice-layout versioning: a copy of the loop where the view `v` has whole consecutive elements | `Speed` | `lower_checked_while` |
-| Push shadows: a vector's length and capacity in variables across `v = v.push(e)` | `Speed` and LLVM | `lower_while`, `vec_push` |
+| Push shadows: a vector's length and capacity in variables across `v.push(e)` (`v = Vec.push(v, e)`) | `Speed` and LLVM | `lower_while`, `vec_push` |
 | Deferred overflow checks (`native/deferred.rs`) | `defers_overflow()` | `lower_deferred_while` |
 
 All four now exist on the MIR. `mir::optimize` runs them in that order

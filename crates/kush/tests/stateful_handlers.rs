@@ -234,7 +234,7 @@ fn buffers_travel_through_an_operation_and_back() {
             while turn < 3 {
                 buffer = perform Fill(buffer);
                 sum = sum + Vec.len(&buffer);
-                buffer = buffer.clear();
+                buffer.clear();
                 turn = turn + 1;
             }
             sum
@@ -246,7 +246,7 @@ fn buffers_travel_through_an_operation_and_back() {
                 resume: linear once fn(Vec<i64>) -> Vec<i64> ! {},
             ) -> Vec<i64> ! {alloc} {
                 calls = calls + 1;
-                resume(v.push(calls).push(calls))
+                resume(Vec.push(Vec.push(v, calls), calls))
             } { core() }
         }"#,
         6,

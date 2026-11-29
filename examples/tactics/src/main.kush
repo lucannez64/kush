@@ -34,15 +34,16 @@ fn line(label: &Bytes, value: Bytes) -> Unit {
     let mut out = Bytes.with_capacity(label.len() + value.len() + 1);
     let mut i = 0;
     while i < label.len() {
-        out = out.push(label[i]);
+        out.push(label[i]);
         i = i + 1;
     }
     i = 0;
     while i < value.len() {
-        out = out.push(value[i]);
+        out.push(value[i]);
         i = i + 1;
     }
-    say(&out.push(10));
+    out.push(10);
+    say(&out);
 }
 
 fn usage() -> i64 {
@@ -95,9 +96,11 @@ fn main() -> i64 ! {io, alloc} {
         }
         let mut out = state.prelude();
         out = printer.term_into(&st.kernel.store, put(out, &Bytes.from("(check ")), proof);
-        out = out.push(32);
+        out.push(32);
         out = printer.term_into(&st.kernel.store, out, goal);
-        say(&out.push(41).push(10));
+        out.push(41);
+        out.push(10);
+        say(&out);
         return 0;
     }
     line(&Bytes.from("goal:    "), show.goal(&st, goal));
@@ -127,7 +130,7 @@ fn put(out: Bytes, value: &Bytes) -> Bytes {
     let mut out = out;
     let mut i = 0;
     while i < value.len() {
-        out = out.push(value[i]);
+        out.push(value[i]);
         i = i + 1;
     }
     out

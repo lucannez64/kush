@@ -14,19 +14,19 @@ fn word(out: Bytes, value: &Bytes) -> Bytes {
     let mut out = out;
     let mut i = 0;
     while i < value.len() {
-        out = out.push(value[i]);
+        out.push(value[i]);
         i = i + 1;
     }
     out
 }
 
 fn open(out: Bytes, tag: &Bytes) -> Bytes {
-    word(out.push(40), tag)
+    word(Bytes.push(out, 40), tag)
 }
 
-fn space(out: Bytes) -> Bytes { out.push(32) }
+fn space(out: Bytes) -> Bytes { Bytes.push(out, 32) }
 
-fn close(out: Bytes) -> Bytes { out.push(41) }
+fn close(out: Bytes) -> Bytes { Bytes.push(out, 41) }
 
 fn number(out: Bytes, value: i64) -> Bytes { text.format_i64_into(out, value) }
 
@@ -73,7 +73,7 @@ pub fn level_into(s: &Store, out: Bytes, id: i64) -> Bytes ! {alloc} {
 
 /// `(a b ...)` for a list of terms.
 fn terms_into(s: &Store, out: Bytes, list: i64) -> Bytes {
-    let mut out = out.push(40);
+    let mut out = Bytes.push(out, 40);
     let n = term.list_len(s, list);
     let mut i = 0;
     while i < n {
@@ -202,5 +202,5 @@ pub fn item_into(s: &Store, out: Bytes, item: Item) -> Bytes ! {alloc} {
         Item.Infer(t) => close(term_into(s, space(open(out, &Bytes.from("infer"))), t)),
         Item.Normalize(t) => close(term_into(s, space(open(out, &Bytes.from("normalize"))), t)),
     };
-    out.push(10)
+    Bytes.push(out, 10)
 }

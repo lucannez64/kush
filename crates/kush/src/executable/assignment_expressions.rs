@@ -5,6 +5,46 @@ use super::*;
 use crate::lexer::Kind;
 
 impl Checker<'_, '_> {
+    /// `slot = value` for a checked `value` of a `let mut` local: the checks
+    /// and bookkeeping of the assignment. Also the lowering of `b.push(x)` on
+    /// a `Bytes` local (FND-STD-MUT).
+    pub(super) fn assign_local(
+        &mut self,
+        slot: usize,
+        value: Expr,
+        span: Span,
+    ) -> Result<(ExprKind, Type)> {
+        let c = self;
+        c.expect(value.ty, c.locals[slot].ty, span)?;
+        if let Some(required) = c.copyable_result_grade(&value)
+            && !c.locals[slot].grade.is_some_and(|grade| grade == required)
+        {
+            return Err(Diagnostic::new(
+                span,
+                format!(
+                    "this copyable result has the must-use @[{required}] contract; assigning it to a binding with another grade would lose the obligation. Bind it with `let` or assign it to a matching @[{required}] binding"
+                ),
+            ));
+        }
+        c.locals[slot].linear |= c.value_moves_linear(&value);
+        c.facts.assign(slot, &value);
+        c.renew_scalar_index(slot, &value)?;
+        c.written_slots.insert(slot);
+        c.closure_writes.remove(&slot);
+        if let Some(targets) = c.closure_write_targets(&value) {
+            c.closure_writes.insert(slot, targets);
+        }
+        c.closure_captures.remove(&slot);
+        if let Some(types) = c.closure_capture_types(&value) {
+            c.closure_captures.insert(slot, types);
+        }
+        let ty = if value.ty == Type::Never {
+            Type::Never
+        } else {
+            Type::Unit
+        };
+        Ok((ExprKind::Assign(slot, Box::new(value)), ty))
+    }
     #[allow(clippy::ptr_arg, clippy::borrowed_box)]
     pub(super) fn assignment_expression(
         &mut self,
@@ -25,35 +65,7 @@ impl Checker<'_, '_> {
                     ));
                 }
                 let value = c.expr_expected(right, Some(c.locals[slot].ty))?;
-                c.expect(value.ty, c.locals[slot].ty, right.span)?;
-                if let Some(required) = c.copyable_result_grade(&value)
-                    && !c.locals[slot].grade.is_some_and(|grade| grade == required)
-                {
-                    return Err(Diagnostic::new(
-                        right.span,
-                        format!(
-                            "this copyable result has the must-use @[{required}] contract; assigning it to a binding with another grade would lose the obligation. Bind it with `let` or assign it to a matching @[{required}] binding"
-                        ),
-                    ));
-                }
-                c.locals[slot].linear |= c.value_moves_linear(&value);
-                c.facts.assign(slot, &value);
-                c.renew_scalar_index(slot, &value)?;
-                c.written_slots.insert(slot);
-                c.closure_writes.remove(&slot);
-                if let Some(targets) = c.closure_write_targets(&value) {
-                    c.closure_writes.insert(slot, targets);
-                }
-                c.closure_captures.remove(&slot);
-                if let Some(types) = c.closure_capture_types(&value) {
-                    c.closure_captures.insert(slot, types);
-                }
-                let ty = if value.ty == Type::Never {
-                    Type::Never
-                } else {
-                    Type::Unit
-                };
-                (ExprKind::Assign(slot, Box::new(value)), ty)
+                c.assign_local(slot, value, right.span)?
             } else if matches!(left.kind, ast::ExprKind::Field { .. }) && c.is_place(left) {
                 let target = c.place(left)?;
                 let field_ty = target.ty;

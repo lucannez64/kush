@@ -1335,8 +1335,8 @@ fn main() -> i64 ! {{alloc}} {{
     if x > 1 {{ let _ = f(&mut k, x); }} else {{ let _ = f(&mut k, 1); }}
     if x > 5 {{ let _ = f(&mut k, 100); }} else {{ k.n = k.n + 1; }}
     let mut items: Vec<Item> = Vec.new();
-    items = items.push(Item.A(10));
-    items = items.push(Item.B(20, 5));
+    items.push(Item.A(10));
+    items.push(Item.B(20, 5));
     let mut i = 0;
     while i < items.len() {{
         match items[i] {{

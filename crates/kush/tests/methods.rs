@@ -60,14 +60,14 @@ fn bytes_vec_and_slice_methods_match_namespace_calls() {
             print_i64(b.get(1));
             let copy = b.copy();
             print_i64(copy.len());
-            let cleared = b.clear();
+            let cleared = Bytes.clear(b);
             print_i64(cleared.len());
             let mut v: Vec<i64> = Vec.new();
-            v = v.push(10);
-            v = v.push(20);
+            v.push(10);
+            v.push(20);
             print_i64(v.len());
             print_i64(v.get(1));
-            v = v.set(0, 7);
+            v.set(0, 7);
             print_i64(v.get(0));
             let view: &[i64] = &v[..];
             print_i64(view.len());
@@ -185,7 +185,7 @@ fn method_calls_do_not_bypass_builtin_checks() {
         "no supported builtin method 'set'",
     );
     rejects(
-        "fn main() -> Unit ! {alloc} { let v: Vec<i64> = Vec.new(); v.push(); }",
+        "fn main() -> Unit ! {alloc} { let mut v: Vec<i64> = Vec.new(); v.push(); }",
         "after its receiver",
     );
     rejects(

@@ -170,7 +170,7 @@ fn a_let_takes_its_element_type_from_the_first_push() {
         "let mut v = Vec.new(); Vec.push(&mut v, 4); Vec.get(&v, 0)",
         4,
     );
-    agrees("let mut v = Vec.new(); v = v.push(5); Vec.get(&v, 0)", 5);
+    agrees("let mut v = Vec.new(); v.push(5); Vec.get(&v, 0)", 5);
 }
 
 #[test]

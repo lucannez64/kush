@@ -338,9 +338,9 @@ fn builtins_views_and_arrays_match_the_evaluator() {
             print_i64(total(&array[..]));
             print_i64(middle(&array[..]));
             let mut list: Vec<i64> = Vec.with_capacity(2);
-            list = list.push(10);
-            list = list.push(20);
-            list = list.push(30);
+            list.push(10);
+            list.push(20);
+            list.push(30);
             print_i64(total(&list[..]));
             print_i64(middle(&list[..]));
             let text = \"héllo\";
@@ -348,7 +348,7 @@ fn builtins_views_and_arrays_match_the_evaluator() {
             print_i64(letters(view));
             print_i64(letters(&view[3..6]));
             let mut bytes = Bytes.with_capacity(1);
-            bytes = bytes.push(7);
+            bytes.push(7);
             print_i64(bytes.len() + bytes.get(0));
         }";
     let program = executable::check(source).unwrap();
@@ -610,8 +610,8 @@ fn a_vector_passed_by_value_is_summed_and_dropped() {
         fn square(x: i64) -> i64 { x * x }
         fn main() -> Unit ! {io, alloc} {
             let mut values: Vec<i64> = Vec.with_capacity(3);
-            values = values.push(square(2));
-            values = values.push(square(3));
+            values.push(square(2));
+            values.push(square(3));
             print_i64(total(values));
         }",
     );

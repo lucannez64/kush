@@ -215,11 +215,11 @@ print_i64(text.scalar_len());
 print_i64(text.byte_at(1));
 
 let mut buffer = Bytes.from("A");
-buffer = buffer.push(66);
+buffer.push(66);
 print_i64(buffer.len());
 
 let mut values: Vec<i64> = Vec.new();
-values = values.push(10);
+values.push(10);
 print_i64(values.get(0));
 ```
 

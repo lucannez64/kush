@@ -149,11 +149,11 @@ fn clear_and_reserve_also_work_as_receiver_methods() {
     let stats = agrees(
         "fn main() -> i64 ! {alloc} {
             let mut values: Vec<i64> = Vec.new();
-            values = values.push(3);
-            values = values.push(4);
-            values = values.reserve(4);
-            let cleared = values.clear();
-            Vec.len(&cleared)
+            values.push(3);
+            values.push(4);
+            values.reserve(4);
+            values.clear();
+            Vec.len(&values)
         }",
         0,
     );

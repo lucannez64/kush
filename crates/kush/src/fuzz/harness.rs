@@ -644,7 +644,7 @@ pub fn sources(program: &Program, targets: &[Target]) -> Sources {
                             "    let mut {name}: Bytes = Bytes.with_capacity({name}_n);\n    let mut fz_k = 0;\n    while fz_k < {name}_n {{ {name} = Bytes.push({name}, __kush_fuzz_word(fz_tape, fz_at, 1)); fz_at = fz_at + 1; fz_k = fz_k + 1; }}\n"
                         )),
                         Collection::Vec(element) => body.push_str(&format!(
-                            "    let mut {name}: Vec<{ty}> = Vec.with_capacity({name}_n);\n    let mut fz_k = 0;\n    while fz_k < {name}_n {{ let fz_e: {ty} = {decode}; {name} = {name}.push(fz_e); fz_at = fz_at + {width}; fz_k = fz_k + 1; }}\n",
+                            "    let mut {name}: Vec<{ty}> = Vec.with_capacity({name}_n);\n    let mut fz_k = 0;\n    while fz_k < {name}_n {{ let fz_e: {ty} = {decode}; {name}.push(fz_e); fz_at = fz_at + {width}; fz_k = fz_k + 1; }}\n",
                             ty = element.type_name(),
                             decode = element.decode("fz_at"),
                             width = element.width(),

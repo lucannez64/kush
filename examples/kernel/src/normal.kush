@@ -226,7 +226,7 @@ fn normal_list(k: &mut Kernel, list: i64) -> Result<i64, i64> {
     while i < n {
         let element = term.list_at(&k.store, list, i);
         let item = normal(k, element)?;
-        items = items.push(item);
+        items.push(item);
         i = i + 1;
     }
     Result.Ok(term.list(&mut k.store, &items))
@@ -240,7 +240,7 @@ fn normal_fields(k: &mut Kernel, t: i64, count: i64) -> Result<i64, i64> {
     while i < count {
         let child = term.field(&k.store, t, i);
         let part = normal(k, child)?;
-        parts = parts.push(part);
+        parts.push(part);
         i = i + 1;
     }
     Result.Ok(rebuild(k, tag, &parts))

@@ -241,7 +241,7 @@ pub fn name_into(s: &Store, out: Bytes, id: i64) -> Bytes ! {alloc} {
     let n = store.size(s, id);
     let mut i = 1;
     while i < n {
-        out = out.push(store.get(s, id, i));
+        out.push(store.get(s, id, i));
         i = i + 1;
     }
     out
@@ -265,7 +265,7 @@ pub fn to_natural(s: &Store, id: i64) -> Natural ! {alloc} {
     let mut limbs: Vec<i64> = Vec.with_capacity(n);
     let mut i = 1;
     while i < n {
-        limbs = limbs.push(store.get(s, id, i));
+        limbs.push(store.get(s, id, i));
         i = i + 1;
     }
     match natural.from_limbs(limbs) {
@@ -332,7 +332,7 @@ pub fn level_succ(s: &mut Store, l: i64) -> Result<i64, i64> ! {alloc} {
     while i < count {
         let offset = level_offset(s, l, i) + 1;
         if offset > MAX_LEVEL { return Result.Err(34); }
-        pairs = pairs.push(level_param(s, l, i)).push(offset);
+        pairs.push(level_param(s, l, i)); pairs.push(offset);
         i = i + 1;
     }
     Result.Ok(level_from(s, next, &pairs))
@@ -349,15 +349,15 @@ pub fn level_max(s: &mut Store, a: i64, b: i64) -> i64 ! {alloc} {
         let pa = if i < na { level_param(s, a, i) } else { MAX_LEVEL + 1 };
         let pb = if j < nb { level_param(s, b, j) } else { MAX_LEVEL + 1 };
         if pa < pb {
-            pairs = pairs.push(pa).push(level_offset(s, a, i));
+            pairs.push(pa); pairs.push(level_offset(s, a, i));
             i = i + 1;
         } else if pb < pa {
-            pairs = pairs.push(pb).push(level_offset(s, b, j));
+            pairs.push(pb); pairs.push(level_offset(s, b, j));
             j = j + 1;
         } else {
             let oa = level_offset(s, a, i);
             let ob = level_offset(s, b, j);
-            pairs = pairs.push(pa).push(if oa > ob { oa } else { ob });
+            pairs.push(pa); pairs.push(if oa > ob { oa } else { ob });
             i = i + 1;
             j = j + 1;
         }
@@ -403,7 +403,7 @@ pub fn level_cells(s: &Store, l: i64) -> Vec<i64> ! {alloc} {
     let mut cells: Vec<i64> = Vec.with_capacity(n);
     let mut i = 1;
     while i < n {
-        cells = cells.push(store.get(s, l, i));
+        cells.push(store.get(s, l, i));
         i = i + 1;
     }
     cells

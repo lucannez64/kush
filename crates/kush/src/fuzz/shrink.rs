@@ -488,7 +488,7 @@ pub fn reproduction(
                         ));
                         for item in items {
                             body.push_str(&format!(
-                                "    {name} = {name}.push({});\n",
+                                "    {name}.push({});\n",
                                 literal(*item, *element)
                             ));
                         }

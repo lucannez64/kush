@@ -238,7 +238,7 @@ const REFINED: &str = r#"
     fn zeroed(n: i64) -> Vec<u8> ! {alloc} {
         let mut v: Vec<u8> = Vec.with_capacity(n);
         let mut i = 0;
-        while i < n { v = v.push(0); i = i + 1; }
+        while i < n { v.push(0); i = i + 1; }
         v
     }
 "#;
@@ -403,13 +403,13 @@ fn closures_capturing_references_stay_scoped() {
         (
             "fn main() -> i64 ! {alloc} {
                  let mut v: Vec<i64> = Vec.new();
-                 v = v.push(1);
+                 v.push(1);
                  let r = &v;
                  let k = fn() -> i64 ! {} { Vec.len(r) };
                  v.push(2);
                  k()
              }",
-            "cannot move an owner while it is borrowed",
+            "cannot replace an owner while a slice view or reference borrows it",
         ),
         (
             "struct D { n: i64 }

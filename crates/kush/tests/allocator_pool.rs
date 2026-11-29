@@ -378,10 +378,10 @@ fn clear_reserve_and_push_reserved_integrate_with_the_pool() {
             let mut values: Vec<i64> = Vec.new();
             values = Vec.push(values, 3);
             values = Vec.push(values, 4);
-            values = values.reserve(64);
+            values.reserve(64);
             let first = Vec.get(&values, 0);
             let second = Vec.get(&values, 1);
-            let cleared = values.clear();
+            let cleared = Vec.clear(values);
             Vec.len(&cleared) + first * 10 + second
         }",
         34,

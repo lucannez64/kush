@@ -119,7 +119,7 @@ pub fn screenshot<M>(m: &Machine<M>, scale: i64) -> Bytes ! {alloc} {
     let mut out = Bytes.with_capacity(32 + width * height * 3);
     out = append(out, &Bytes.from("P6\n"));
     out = text.format_i64_into(out, width);
-    out = out.push(32);
+    out.push(32);
     out = text.format_i64_into(out, height);
     out = append(out, &Bytes.from("\n255\n"));
     // Each source pixel is repeated `scale` times across and down.
@@ -132,7 +132,7 @@ pub fn screenshot<M>(m: &Machine<M>, scale: i64) -> Bytes ! {alloc} {
                 let (r, g, b) = rgb(m.screen[sy * machine.SCREEN_WIDTH + sx]);
                 let mut repeat_x = 0;
                 while repeat_x < scale {
-                    out = out.push(r).push(g).push(b);
+                    out.push(r); out.push(g); out.push(b);
                     repeat_x = repeat_x + 1;
                 }
                 sx = sx + 1;
@@ -149,7 +149,7 @@ pub fn serial_text<M>(m: &Machine<M>) -> Bytes ! {alloc} {
     let mut out = Bytes.with_capacity(m.serial.len());
     let mut i = 0;
     while i < m.serial.len() {
-        out = out.push(Int.convert(m.serial[i]));
+        out.push(Int.convert(m.serial[i]));
         i = i + 1;
     }
     out
@@ -159,7 +159,7 @@ pub fn append(out: Bytes, more: &Bytes) -> Bytes ! {alloc} {
     let mut result = out;
     let mut i = 0;
     while i < more.len() {
-        result = result.push(more[i]);
+        result.push(more[i]);
         i = i + 1;
     }
     result

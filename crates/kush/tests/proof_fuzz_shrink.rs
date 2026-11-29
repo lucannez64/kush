@@ -170,7 +170,7 @@ fn applied_suggestions_remove_the_check() {
 fn next(x: i64, {next}) -> i64 ! {{}} {{ x + 1 }}
 fn main() -> i64 ! {{alloc}} {{
     let mut v: Vec<i64> = Vec.new();
-    v = v.push(4);
+    v.push(4);
     if v.len() > 0 {{ at(&v, 0, _) + next(5, _) }} else {{ 0 }}
 }}"
     );

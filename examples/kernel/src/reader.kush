@@ -226,7 +226,7 @@ fn terms(s: &mut Store, src: &Bytes, at: i64, depth: i64) -> Result<Parsed, i64>
     let mut items: Vec<i64> = Vec.new();
     while !at_close(src, at) {
         let Parsed { value: item, next: next } = term_at(s, src, at, depth + 1)?;
-        items = items.push(item);
+        items.push(item);
         at = next;
     }
     let value = term.list(s, &items);
@@ -242,7 +242,7 @@ fn fields(
     let mut i = 0;
     while i < wanted {
         let Parsed { value: item, next: next } = term_at(s, src, at, depth + 1)?;
-        items = items.push(item);
+        items.push(item);
         at = next;
         i = i + 1;
     }
@@ -282,7 +282,7 @@ fn term_at(s: &mut Store, src: &Bytes, at: i64, depth: i64) -> Result<Parsed, i6
         let mut levels: Vec<i64> = Vec.new();
         while !at_close(src, at) {
             let Parsed { value: l, next: next } = level(s, src, at, depth + 1)?;
-            levels = levels.push(l);
+            levels.push(l);
             at = next;
         }
         let list = term.list(s, &levels);
@@ -459,7 +459,7 @@ fn item(s: &mut Store, src: &Bytes, at: i64) -> Result<ParsedItem, i64> {
         let mut constructors: Vec<i64> = Vec.new();
         while !at_close(src, at) {
             let Parsed { value: c, next: next } = constructor(s, src, at)?;
-            constructors = constructors.push(c);
+            constructors.push(c);
             at = next;
         }
         let list = term.list(s, &constructors);
@@ -490,7 +490,7 @@ pub fn read(s: &mut Store, src: &Bytes) -> Result<Vec<Item>, i64> ! {alloc} {
     let mut at = skip(src, 0);
     while at < src.len() {
         let ParsedItem { item: next_item, next: next } = item(s, src, at)?;
-        items = items.push(next_item);
+        items.push(next_item);
         at = skip(src, next);
     }
     Result.Ok(items)

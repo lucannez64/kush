@@ -74,9 +74,9 @@ fn div(a: i64, b: i64) -> i64 ! {} { a / b }
 fn shift(a: u8, b: u8) -> u8 ! {} { a >> b }
 fn main() -> i64 ! {alloc} {
     let mut v: Vec<i64> = Vec.new();
-    v = v.push(1);
-    v = v.push(2);
-    v = v.push(3);
+    v.push(1);
+    v.push(2);
+    v.push(3);
     let a: i64 = Int.convert(bump(250, 3));
     let b: i64 = Int.convert(neg(5));
     let c = at(&v, 1) + at(&v, 2);
@@ -104,7 +104,7 @@ fn bounds_division_and_shift_failures_name_their_sites() {
     let bounds = run("fn at(v: &Vec<i64>, i: i64) -> i64 ! {} { v[i] }
 fn main() -> i64 ! {alloc} {
     let mut v: Vec<i64> = Vec.new();
-    v = v.push(1);
+    v.push(1);
     at(&v, 0) + at(&v, 3)
 }");
     assert_eq!(bounds.failed_text(), "v[i]");
@@ -167,8 +167,8 @@ fn deferred_overflow_is_off_in_fuzz_builds() {
 }
 fn main() -> i64 ! {alloc} {
     let mut v: Vec<i64> = Vec.new();
-    v = v.push(9223372036854775807);
-    v = v.push(1);
+    v.push(9223372036854775807);
+    v.push(1);
     sum(&v)
 }");
     assert_eq!(run.failed_text(), "total + v[i]");

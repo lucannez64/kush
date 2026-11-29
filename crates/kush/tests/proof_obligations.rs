@@ -80,10 +80,10 @@ fn refined(r: &Ram, i: i64) -> u8 ! {} { r.cells[i] }
 fn proved(r: &Ram, i: i64) -> u8 ! {} { if i >= 0 && i < 16 { r.cells[i] } else { 0 } }
 fn main() -> i64 ! {alloc} {
     let mut v: Vec<i64> = Vec.new();
-    v = v.push(1);
+    v.push(1);
     let mut cells: Vec<u8> = Vec.new();
     let mut k = 0;
-    while k < 16 { cells = cells.push(0); k = k + 1; }
+    while k < 16 { cells.push(0); k = k + 1; }
     let r = Ram { cells: cells };
     plain(&v, 0) + Int.convert(refined(&r, 1)) + Int.convert(proved(&r, 2))
 }";
@@ -142,7 +142,7 @@ fn slice_and_array_accesses_are_recorded() {
         "fn first(s: &[i64], i: i64) -> i64 ! {} { s[i] }
 fn main() -> i64 ! {alloc} {
     let mut v: Vec<i64> = Vec.new();
-    v = v.push(7);
+    v.push(7);
     first(&v[..], 0)
 }",
     );
@@ -190,7 +190,7 @@ fn main() -> i64 ! {} { div(1, 0) }",
         "fn at(v: &Vec<i64>, i: i64) -> i64 ! {} { v[i] }
 fn main() -> i64 ! {alloc} {
     let mut v: Vec<i64> = Vec.new();
-    v = v.push(1);
+    v.push(1);
     at(&v, 3)
 }",
         "bounds",

@@ -179,7 +179,7 @@ pub fn hypotheses(s: &Store, context: i64) -> Vec<i64> ! {alloc} {
     let mut out: Vec<i64> = Vec.with_capacity(n);
     let mut i = 0;
     while i < n {
-        out = out.push(term.list_at(s, context, i));
+        out.push(term.list_at(s, context, i));
         i = i + 1;
     }
     out
@@ -250,7 +250,7 @@ fn elim_and(st: &mut State, h: i64, g: i64) -> i64 {
     let b2 = term.lam(s, prop, b3);
     let branch = term.lam(s, prop, b2);
     let mut items: Vec<i64> = Vec.new();
-    items = items.push(branch);
+    items.push(branch);
     let branches = term.list(s, &items);
     term.indelim(s, name, motive, branches, h)
 }
@@ -290,8 +290,8 @@ fn elim_or(st: &mut State, h: i64, g: i64) -> i64 {
     let r2 = term.lam(s, prop, r3);
     let right = term.lam(s, prop, r2);
     let mut items: Vec<i64> = Vec.new();
-    items = items.push(left);
-    items = items.push(right);
+    items.push(left);
+    items.push(right);
     let branches = term.list(s, &items);
     term.indelim(s, name, motive, branches, h)
 }
@@ -333,7 +333,7 @@ fn concludes(st: &mut State, context: i64, ty: i64, goal: i64) -> Bool {
         if head < 0 || shape(st, head) != PI {
             return false;
         }
-        items = items.push(term.field(&st.kernel.store, head, 0));
+        items.push(term.field(&st.kernel.store, head, 0));
         t = term.field(&st.kernel.store, head, 1);
         binders = binders + 1;
         let lifted = subst.shift(&mut st.kernel.store, goal, binders, 0);
@@ -351,13 +351,13 @@ fn alternatives(st: &mut State, context: i64, goal: i64) -> i64 {
     let mut i = 0;
     while i < n {
         let ty = term.list_at(&st.kernel.store, context, n - 1 - i);
-        types = types.push(subst.shift(&mut st.kernel.store, ty, i + 1, 0));
+        types.push(subst.shift(&mut st.kernel.store, ty, i + 1, 0));
         i = i + 1;
     }
     i = 0;
     while i < n {
         if defeq_in(st, &items, types[i], goal) {
-            out = out.push(ASSUMPTION * RULE + i);
+            out.push(ASSUMPTION * RULE + i);
         }
         i = i + 1;
     }
@@ -367,7 +367,7 @@ fn alternatives(st: &mut State, context: i64, goal: i64) -> i64 {
         if head >= 0 {
             let kind = shape(st, head);
             if kind == AND || kind == OR || kind == FALSE {
-                out = out.push(CASES * RULE + i);
+                out.push(CASES * RULE + i);
             }
         }
         i = i + 1;
@@ -375,19 +375,19 @@ fn alternatives(st: &mut State, context: i64, goal: i64) -> i64 {
     i = 0;
     while i < n {
         if concludes(st, context, types[i], goal) {
-            out = out.push(APPLY * RULE + i);
+            out.push(APPLY * RULE + i);
         }
         i = i + 1;
     }
     if shape(st, goal) == OR {
-        out = out.push(LEFT * RULE);
-        out = out.push(RIGHT * RULE);
+        out.push(LEFT * RULE);
+        out.push(RIGHT * RULE);
     }
     // A store list holds terms: each code is an `i64` literal term.
     let mut terms: Vec<i64> = Vec.with_capacity(out.len());
     i = 0;
     while i < out.len() {
-        terms = terms.push(term.int(&mut st.kernel.store, out[i]));
+        terms.push(term.int(&mut st.kernel.store, out[i]));
         i = i + 1;
     }
     term.list(&mut st.kernel.store, &terms)
@@ -405,7 +405,7 @@ pub fn answer(st: &mut State, q: Query) -> i64 ! {alloc} {
         },
         Query.Extend(context, ty) => {
             let mut items = hypotheses(&st.kernel.store, context);
-            items = items.push(ty);
+            items.push(ty);
             term.list(&mut st.kernel.store, &items)
         },
         Query.Whnf(context, t) => {

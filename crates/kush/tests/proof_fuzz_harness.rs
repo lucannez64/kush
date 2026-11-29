@@ -38,7 +38,7 @@ const MAIN: &str = "module app;
 use app.lib;
 fn main() -> i64 ! {alloc} {
     let mut v: Vec<i64> = Vec.new();
-    v = v.push(1);
+    v.push(1);
     lib.at(&v, 0) + lib.sum(lib.Pair { a: 1, b: 2 }) + lib.twice(1, true) + lib.calls(1)
         + lib.spend(lib.mint(1))
 }";

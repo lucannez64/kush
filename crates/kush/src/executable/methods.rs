@@ -138,13 +138,64 @@ impl Checker<'_, '_> {
                 matches!(ty, Type::Vec(_) | Type::Bytes | Type::String | Type::Box(_))
             });
         // A mutating Vec builtin on a field (`m.log.push(x)`) updates the
-        // field in place through `&mut m.log`, instead of consuming it.
-        let mutated_field = matches!(name, "push" | "set" | "clear" | "reserve" | "replace")
+        // field in place through `&mut m.log`, and so does `v.replace(w)` on
+        // a local; a local's push, set, clear and reserve are assignments
+        // (below).
+        let mutated_field = (matches!(name, "push" | "set" | "clear" | "reserve" | "replace")
             && matches!(receiver.kind, ast::ExprKind::Field { .. })
+            || name == "replace" && matches!(receiver.kind, ast::ExprKind::Name(_)))
             && self.is_place(receiver)
             && self
                 .place_type(receiver)
                 .is_some_and(|ty| matches!(ty, Type::Vec(_)));
+        // FND-STD-MUT: method syntax updates a buffer local in place.
+        // `v.push(x)` is `v = Vec.push(v, x)` and `b.push(x)` is
+        // `b = Bytes.push(b, x)`, so the generated code is the consuming
+        // form's (and its loop optimizations apply); the function forms
+        // still consume and return the buffer.
+        let buffer = matches!(receiver.kind, ast::ExprKind::Name(_))
+            .then(|| self.place_type(receiver))
+            .flatten()
+            .filter(|_| self.is_place(receiver));
+        let in_place = match buffer {
+            Some(Type::Bytes) => matches!(name, "push" | "clear" | "push_reserved"),
+            Some(Type::Vec(_)) => matches!(name, "push" | "set" | "clear" | "reserve"),
+            _ => false,
+        };
+        if in_place {
+            let slot = self.slot(receiver.span)?;
+            let kind = if buffer == Some(Type::Bytes) {
+                "Bytes"
+            } else {
+                "Vec"
+            };
+            if !self.locals[slot].mutable {
+                return Err(Diagnostic::new(
+                    receiver.span,
+                    format!(
+                        "'.{name}' updates this {kind} in place; declare it with let mut, or write {kind}.{name}(..) to consume it"
+                    ),
+                ));
+            }
+            let first = self.expr(receiver)?;
+            let value = if kind == "Bytes" {
+                let op = match name {
+                    "push" => BytesOp::Push,
+                    "clear" => BytesOp::Clear,
+                    _ => BytesOp::PushReserved,
+                };
+                self.bytes_method(op, first, arguments, None, span)?
+            } else {
+                self.vec_call_with(&format!("Vec.{name}"), first, arguments, None, span)?
+            };
+            let (kind, ty) = self.assign_local(slot, value, span)?;
+            return Ok(Expr {
+                kind,
+                ty,
+                span,
+                resource: None,
+            });
+        }
         let first = if owning_field {
             self.container_receiver(receiver, false)?
         } else if mutated_field {

@@ -128,7 +128,7 @@ fn pixels(screen: &Vec<u8> where len >= 23040) -> Bytes {
     let mut i = 0;
     while i < size {
         let (r, g, b) = emulator.rgb(screen[i]);
-        out = out.push(r).push(g).push(b);
+        out.push(r); out.push(g); out.push(b);
         i = i + 1;
     }
     out

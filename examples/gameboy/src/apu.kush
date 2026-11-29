@@ -85,7 +85,7 @@ pub fn new() -> Apu ! {alloc} {
     let mut i = 0;
     while i < 16 {
         // The DMG powers up with this pattern in wave RAM.
-        wave_ram = wave_ram.push(if i % 2 == 0 { 0x00 } else { 0xFF });
+        wave_ram.push(if i % 2 == 0 { 0x00 } else { 0xFF });
         i = i + 1;
     }
     Apu {

@@ -38,7 +38,7 @@ fn walk_list(s: &mut Store, op: Op, list: i64, depth: i64, generation: i64) -> R
     while i < n {
         let item = term.list_at(s, list, i);
         let walked = walk(s, op, item, depth, generation)?;
-        items = items.push(walked);
+        items.push(walked);
         i = i + 1;
     }
     Result.Ok(term.list(s, &items))
@@ -51,7 +51,7 @@ fn levels_list(s: &mut Store, list: i64, levels: i64) -> Result<i64, i64> {
     while i < n {
         let level = term.list_at(s, list, i);
         let instantiated = term.level_instantiate(s, level, levels)?;
-        items = items.push(instantiated);
+        items.push(instantiated);
         i = i + 1;
     }
     Result.Ok(term.list(s, &items))
@@ -224,14 +224,14 @@ pub fn arguments(s: &Store, t: i64) -> Vec<i64> ! {alloc} {
     let mut reversed: Vec<i64> = Vec.new();
     let mut current = t;
     while term.tag(s, current) == term.APP {
-        reversed = reversed.push(term.field(s, current, 1));
+        reversed.push(term.field(s, current, 1));
         current = term.field(s, current, 0);
     }
     let n = reversed.len();
     let mut out: Vec<i64> = Vec.with_capacity(n);
     let mut i = n - 1;
     while i >= 0 {
-        out = out.push(reversed[i]);
+        out.push(reversed[i]);
         i = i - 1;
     }
     out

@@ -51,7 +51,7 @@ fn the_store_grows_and_keeps_every_id() -> Unit {
     let mut ids: Vec<i64> = Vec.new();
     let mut i = 0;
     while i < 40000 {
-        ids = ids.push(term.var(&mut s, i));
+        ids.push(term.var(&mut s, i));
         i = i + 1;
     }
     i = 0;
@@ -143,7 +143,7 @@ fn terms(s: &mut Store, items: &Bytes) -> i64 {
     let wrapped = parse(s, items);
     // `(app f a)` gives two items; build the list from an application spine.
     let mut list: Vec<i64> = Vec.new();
-    list = list.push(term.field(s, wrapped, 0)).push(term.field(s, wrapped, 1));
+    list.push(term.field(s, wrapped, 0)); list.push(term.field(s, wrapped, 1));
     term.list(s, &list)
 }
 
@@ -212,12 +212,12 @@ fn universe_parameters_are_instantiated_everywhere() -> Unit {
     let three = term.level_of(&mut s, 3);
     let u0 = term.level_var(&mut s, 0);
     let mut levels: Vec<i64> = Vec.new();
-    levels = levels.push(three).push(u0);
+    levels.push(three); levels.push(u0);
     let list = term.list(&mut s, &levels);
     let r = match subst.instantiate_levels(&mut s, t, list) { Result.Ok(r) => r, Result.Err(_) => -1 };
     shows(&s, r, &Bytes.from("(pi (sort 3) (app (global id (max 1 (u 0))) (sort (succ (u 0)))))"));
     let mut short: Vec<i64> = Vec.new();
-    short = short.push(three);
+    short.push(three);
     let one = term.list(&mut s, &short);
     test.is_true(match subst.instantiate_levels(&mut s, t, one) {
         Result.Ok(_) => false,
@@ -341,7 +341,7 @@ fn data_families_are_admitted_and_eliminated() -> Unit {
                     Result.Ok(_) => 0,
                     Result.Err(code) => code,
                 };
-                verdicts = verdicts.push(code);
+                verdicts.push(code);
             },
             _ => {},
         }
@@ -368,7 +368,7 @@ fn the_api_works_in_a_context() -> Unit {
     let mut k = engine.new();
     let nat = parse(&mut k.store, &Bytes.from("nat"));
     let mut context: Vec<i64> = Vec.new();
-    context = context.push(nat);
+    context.push(nat);
     // n : Nat |- n : Nat, succ n : Nat, and (λx. x) n reduces to n.
     let n = parse(&mut k.store, &Bytes.from("(var 0)"));
     let inferred = api.infer(&mut k, &context, n);
@@ -384,7 +384,7 @@ fn the_api_works_in_a_context() -> Unit {
     // A context entry that is not a type is rejected.
     let zero = parse(&mut k.store, &Bytes.from("zero"));
     let mut bad: Vec<i64> = Vec.new();
-    bad = bad.push(zero);
+    bad.push(zero);
     let rejected = api.infer(&mut k, &bad, zero);
     test.is_true(match rejected { Result.Ok(_) => false, Result.Err(code) => code == error.NOT_A_TYPE });
     // An unchecked term is not reduced: (succ (sort 0)) is ill-typed.

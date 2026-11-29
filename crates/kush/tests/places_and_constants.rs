@@ -87,9 +87,9 @@ fn elements_of_fields_are_read_and_written_in_place() {
         fn view(s: &mut [i64]) -> Unit ! {} { s[2] = s[0] + s[1]; s[0] = 5; }
         fn main() -> i64 ! {io, alloc} {
             let mut v: Vec<u8> = Vec.new();
-            v = v.push(1);
-            v = v.push(2);
-            v = v.push(3);
+            v.push(1);
+            v.push(2);
+            v.push(3);
             v[2] = 30;
             print_i64(Int.convert(v[2]));
             let mut m = M { a: 9, memory: v, text: Bytes.from("xy") };
@@ -133,7 +133,7 @@ fn elements_of_fields_are_read_and_written_in_place() {
         r#"
         fn main() -> i64 ! {alloc} {
             let mut boxes: Vec<Box<i64>> = Vec.new();
-            boxes = boxes.push(Box.new(1));
+            boxes.push(Box.new(1));
             boxes[0] = Box.new(2);
             0
         }
@@ -198,8 +198,8 @@ fn methods_are_called_on_fields_and_through_references() {
             twice(&mut plain.counter);
             print_i64(plain.counter.current());
             let mut history: Vec<i64> = Vec.new();
-            history = history.push(7);
-            history = history.push(8);
+            history.push(7);
+            history.push(8);
             let mut owning = Machine { cycles: 0, counter: Owning { n: 1, history: history } };
             print_i64(tick(&mut owning));
             0

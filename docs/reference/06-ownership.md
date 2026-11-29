@@ -134,10 +134,10 @@ Rules:
 ```kush eval
 fn main() -> Unit ! {io, alloc} {
     let mut v: Vec<i64> = Vec.new();
-    v = v.push(1);
+    v.push(1);
     let view = &v[..];
     print_i64(view.get(0));
-    v = v.push(2);          // fine: `view` is no longer used
+    v.push(2);          // fine: `view` is no longer used
     print_i64(v.len());
 
     let mut a: [i64; 4] = [1, 2, 3, 4];
@@ -157,9 +157,9 @@ fn main() -> Unit ! {io, alloc} {
 ```kush reject
 fn main() -> i64 ! {alloc} {
     let mut v: Vec<i64> = Vec.new();
-    v = v.push(1);
+    v.push(1);
     let view = &v[..];
-    v = v.push(2);
+    v.push(2);
     view.get(0)
 }
 // error: cannot replace an owner while a slice view or reference borrows it

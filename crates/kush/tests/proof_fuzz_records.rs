@@ -72,7 +72,7 @@ use app.shapes;
 fn main() -> i64 ! {alloc} {
     let mut cells: Vec<u8> = Vec.new();
     let mut i = 0;
-    while i < 16 { cells = cells.push(0); i = i + 1; }
+    while i < 16 { cells.push(0); i = i + 1; }
     let g = shapes.Grid { cells: cells, mode: shapes.Mode.Off, scale: 1 };
     lib.twice(&g)
 }";

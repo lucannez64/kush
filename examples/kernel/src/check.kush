@@ -343,7 +343,7 @@ fn check_motive_in(k: &mut Kernel, motive: i64, name: i64, params: i64, levels: 
     let mut vars: Vec<i64> = Vec.with_capacity(count);
     let mut j = count - 1;
     while j >= 0 {
-        vars = vars.push(term.var(&mut k.store, j));
+        vars.push(term.var(&mut k.store, j));
         j = j - 1;
     }
     let var_list = term.list(&mut k.store, &vars);
@@ -443,7 +443,7 @@ pub fn define_data(
     let mut i = 0;
     while i < count {
         let c = term.list_at(&k.store, constructors, i);
-        types = types.push(data.constructor_type(&mut k.store, name, params, own, c));
+        types.push(data.constructor_type(&mut k.store, name, params, own, c));
         i = i + 1;
     }
     let type_list = term.list(&mut k.store, &types);
@@ -580,7 +580,7 @@ fn constructor_types(
         } else if universe != sort {
             return Result.Err(error.UNIVERSE_ESCAPE);
         }
-        types = types.push(data.constructor_type(&mut k.store, name, params, own, c));
+        types.push(data.constructor_type(&mut k.store, name, params, own, c));
         i = i + 1;
     }
     engine.truncate(k, 0);

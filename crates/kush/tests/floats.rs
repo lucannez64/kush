@@ -360,7 +360,7 @@ fn floats_flow_through_tuples_records_enums_vectors_generics_and_callables() {
             let holder: Holder = Holder { value: 4.5 };
             print_float(holder.value);
             let mut values: Vec<f64> = Vec.new();
-            values = values.push(3.5);
+            values.push(3.5);
             print_float(values.get(0));
             let arr: [f64; 2] = [1.25, 2.5];
             print_float(arr[0] + arr[1]);

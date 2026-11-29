@@ -22,7 +22,7 @@ const FRAME_NS: i64 = 16742706;
 const ROWS: i64 = 72;
 
 fn escape(out: Bytes) -> Bytes {
-    out.push(27).push(91)
+    Bytes.push(Bytes.push(out, 27), 91)
 }
 
 fn colour(out: Bytes, ground: i64, shade: u8) -> Bytes {
@@ -31,11 +31,11 @@ fn colour(out: Bytes, ground: i64, shade: u8) -> Bytes {
     o = text.format_i64_into(o, ground);
     o = emulator.append(o, &Bytes.from(";2;"));
     o = text.format_i64_into(o, r);
-    o = o.push(59);
+    o.push(59);
     o = text.format_i64_into(o, g);
-    o = o.push(59);
+    o.push(59);
     o = text.format_i64_into(o, b);
-    o.push(109)
+    Bytes.push(o, 109)
 }
 
 /// Append the cells that differ from `shown`, and record them there.
@@ -61,9 +61,9 @@ fn draw(screen: &Vec<u8> where len >= 23040, shown: &mut Vec<u8> where len >= 23
                 if cell != cursor {
                     o = escape(o);
                     o = text.format_i64_into(o, row + 1);
-                    o = o.push(59);
+                    o.push(59);
                     o = text.format_i64_into(o, x + 1);
-                    o = o.push(72);
+                    o.push(72);
                 }
                 if top != foreground {
                     o = colour(o, 38, top);
@@ -74,7 +74,7 @@ fn draw(screen: &Vec<u8> where len >= 23040, shown: &mut Vec<u8> where len >= 23
                     background = bottom;
                 }
                 // U+2580 UPPER HALF BLOCK.
-                o = o.push(0xE2).push(0x96).push(0x80);
+                o.push(0xE2); o.push(0x96); o.push(0x80);
                 // The terminal may be wider than the screen: at the end of
                 // a row the cursor does not wrap to the next one.
                 cursor = if x + 1 == width { -1 } else { cell + 1 };
@@ -108,7 +108,7 @@ pub fn play<M: Mapper>(m: &mut Machine<M>, title: &Bytes) -> Result<Unit, i64> !
     let mut cells: Vec<u8> = Vec.with_capacity(machine.SCREEN_WIDTH * machine.SCREEN_HEIGHT);
     let mut i = 0;
     while i < machine.SCREEN_WIDTH * machine.SCREEN_HEIGHT {
-        cells = cells.push(255);
+        cells.push(255);
         i = i + 1;
     }
     let shown = &mut cells;

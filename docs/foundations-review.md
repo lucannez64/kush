@@ -117,6 +117,9 @@ arguments, so expected types propagate into arguments and constructors.
 
 - `v.push(3)` resolves to the consuming `Vec.push(v, x) -> Vec`, so it moves
   `v` ("cannot borrow a moved owner"); code writes `v = v.push(x)`.
+  Done (FND-STD-MUT): method syntax updates a `let mut` `Vec` or `Bytes` local
+  in place (`v.push(x)` is `v = Vec.push(v, x)`), and the function forms keep
+  consuming. The examples, tests and docs were migrated.
 - `std.text` works on `&Bytes`, not `String` / `&str`; `==` on strings is
   rejected.
 - Errors are `Result<_, i64>` codes.

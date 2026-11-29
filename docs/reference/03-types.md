@@ -346,7 +346,7 @@ fn main() -> Unit ! {io, alloc} {
     let view = text.substr(0, 3);
     print_i64(view.scalar_len());
     let mut bytes = Bytes.from("ab");
-    bytes = bytes.push(99);
+    bytes.push(99);
     print_i64(bytes.len());
 }
 ```
@@ -358,10 +358,37 @@ fn main() -> Unit ! {io, alloc} {
 3
 ```
 
-`Bytes.push` and `Vec.push` consume the buffer and return it, so method
-syntax is written `v = v.push(x)` ([planned change](../foundations-review.md):
-FND-STD-MUT). `String` has no `==`; text helpers in `std.text` work on
-`Bytes`:
+Method syntax updates a `let mut` buffer in place: `v.push(x)`,
+`v.set(i, x)`, `v.clear()` and `v.reserve(n)` on a `Vec`, and `b.push(x)`,
+`b.clear()` on `Bytes`. The calls return `Unit`. The function forms
+`Vec.push(v, x)` and `Bytes.push(b, x)` consume the buffer and return it, for
+building a value in an expression:
+
+```kush eval
+fn line(text: Bytes) -> Bytes ! {alloc} { Bytes.push(text, 10) }
+
+fn main() -> Unit ! {io, alloc} {
+    let mut b = Bytes.from("ok");
+    b.push(33);
+    let c = line(b);
+    print_i64(c.len());
+}
+```
+
+```output
+4
+```
+
+```kush reject
+fn main() -> i64 ! {alloc} {
+    let b = Bytes.from("ok");
+    b.push(33);
+    0
+}
+// error: updates this Bytes in place; declare it with let mut
+```
+
+`String` has no `==`; text helpers in `std.text` work on `Bytes`:
 
 ```kush reject
 fn same() -> Bool ! {alloc} { "a" == "a" }
@@ -376,8 +403,8 @@ fn main() -> i64 ! {} { 0 }
 ```kush eval
 fn main() -> Unit ! {io, alloc} {
     let mut v: Vec<i64> = Vec.new();
-    v = v.push(10);
-    v = v.push(32);
+    v.push(10);
+    v.push(32);
     print_i64(v.get(0) + v.get(1));
     let b = Box.new(5);
     print_i64(Box.take(b) + v.len());
@@ -407,7 +434,7 @@ fn main() -> Unit ! {io, alloc} {
 
 An unannotated `let` takes what its value leaves open from the binding's
 first use. That use must be a push (`v = Vec.push(v, x)`,
-`Vec.push(&mut v, x)`, `v = v.push(x)`) or a by-value argument of a generic
+`Vec.push(&mut v, x)`, `v.push(x)`) or a by-value argument of a generic
 function. Its other arguments count only if they are literals, constructors
 or locals declared before the `let`:
 

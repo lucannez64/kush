@@ -43,7 +43,7 @@ fn say(text: &Bytes) -> Unit {
 }
 
 fn line(text: Bytes) -> Unit {
-    say(&text.push(10));
+    say(&Bytes.push(text, 10));
 }
 
 fn argument(index: i64) -> Result<Bytes, i64> {
@@ -56,7 +56,7 @@ fn load(path: &Bytes) -> Result<Vec<u8>, i64> {
     let mut rom: Vec<u8> = Vec.with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        rom = rom.push(Int.truncate(bytes[i]));
+        rom.push(Int.truncate(bytes[i]));
         i = i + 1;
     }
     Ok(rom)
@@ -73,7 +73,7 @@ fn save_path(rom: &Bytes) -> Bytes {
     }
     let mut out = Bytes.with_capacity(cut + 4);
     let mut j = 0;
-    while j < cut { out = out.push(rom[j]); j = j + 1; }
+    while j < cut { out.push(rom[j]); j = j + 1; }
     emulator.append(out, &Bytes.from(".sav"))
 }
 
@@ -173,7 +173,7 @@ fn headless<M: Mapper>(m: &mut Machine<M>, frames: i64, screenshot: &Bytes) -> i
         let mut message = Bytes.with_capacity(256);
         let mut address: u16 = 0xA004;
         while machine.read(m, address) != 0 && address < 0xBFFF {
-            message = message.push(Int.convert(machine.read(m, address)));
+            message.push(Int.convert(machine.read(m, address)));
             address = address + 1;
         }
         line(message);

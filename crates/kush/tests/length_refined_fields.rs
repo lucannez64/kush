@@ -53,7 +53,7 @@ const MEMORY: &str = r#"
     fn zeroed(n: i64) -> Vec<u8> ! {alloc} {
         let mut v: Vec<u8> = Vec.with_capacity(n);
         let mut i = 0;
-        while i < n { v = v.push(0); i = i + 1; }
+        while i < n { v.push(0); i = i + 1; }
         v
     }
 "#;
@@ -254,7 +254,7 @@ const SMALL: &str = r#"
     fn zeroed(n: i64) -> Vec<u8> ! {alloc} {
         let mut v: Vec<u8> = Vec.with_capacity(n);
         let mut i = 0;
-        while i < n { v = v.push(0); i = i + 1; }
+        while i < n { v.push(0); i = i + 1; }
         v
     }
 "#;
@@ -270,7 +270,7 @@ fn replace_swaps_a_vector_out_of_a_place_without_copying() {
             let mut m = Memory {{ tag: 1, ram: zeroed(SIZE), log: Vec.new() }};
             m.ram[5] = 42;
             let mut log: Vec<u8> = Vec.new();
-            log = log.push(7);
+            log.push(7);
             let empty = m.log.replace(log);
             let old = swap_in(&mut m, zeroed(SIZE + 1));
             print_i64(Int.convert(old[5]));

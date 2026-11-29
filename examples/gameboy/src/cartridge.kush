@@ -41,7 +41,7 @@ pub fn mirrored(image: &Vec<u8>, size: i64) -> Vec<u8> ! {alloc} {
     while i < size {
         let mut j = 0;
         while j < length && i < size {
-            out = out.push(image[j]);
+            out.push(image[j]);
             j = j + 1;
             i = i + 1;
         }
@@ -64,7 +64,7 @@ fn saved_bytes(ram: &Vec<u8>, size: i64, battery: Bool) -> Bytes {
     let mut out = Bytes.with_capacity(size);
     let mut i = 0;
     while i < size && i < ram.len() {
-        out = out.push(Int.convert(ram[i]));
+        out.push(Int.convert(ram[i]));
         i = i + 1;
     }
     out
@@ -116,7 +116,7 @@ pub fn title(rom: &Vec<u8>) -> Bytes ! {alloc} {
     while i < 0x144 invariant { 0x134 <= i } {
         let c = Vec.at(rom, i, _);
         if c == 0 { return out; }
-        if c >= 0x20 && c < 0x7F { out = out.push(Int.convert(c)); }
+        if c >= 0x20 && c < 0x7F { out.push(Int.convert(c)); }
         i = i + 1;
     }
     out
@@ -125,7 +125,7 @@ pub fn title(rom: &Vec<u8>) -> Bytes ! {alloc} {
 pub fn zeroed(size: i64) -> Vec<u8> ! {alloc} {
     let mut out: Vec<u8> = Vec.with_capacity(size);
     let mut i = 0;
-    while i < size { out = out.push(0); i = i + 1; }
+    while i < size { out.push(0); i = i + 1; }
     out
 }
 
