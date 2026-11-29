@@ -27,7 +27,8 @@ Kernel exchange (docs/kernel-exchange.md):\n\
   kush kernel <file.kcore>    answer an exchange file with the Rust kernel\n\n\
 Compiler IR (docs/mir-design.md):\n\
   kush mir <file.kush> [--stats]  print the control-flow-graph IR of each covered function\n\
-  kush mir <file.kush> --release [--backend llvm]  the IR after a release build's loop passes\n\n\
+  kush mir <file.kush> --release [--backend llvm]  the IR after a release build's loop passes\n\
+  kush mir <file.kush> --check    the borrow checker's IR: loans, storage ends, suspension points\n\n\
 Projects (Kush.toml):\n\
   kush new <directory> [--name <name>]\n\
   kush check [--manifest-path <Kush.toml>] [--locked]\n\
@@ -128,16 +129,19 @@ fn exchange_command(
 /// `--backend llvm`, ...), the bodies are printed after the loop passes such
 /// a build runs.
 fn mir_command(args: &[OsString], out: &mut impl Write) -> Result<u8, (u8, String)> {
-    const USAGE: &str = "usage: kush mir <file> [--stats] [--release] [--backend cranelift|llvm] [--target-cpu baseline|native] [--deferred-overflow|--no-deferred-overflow]";
+    const USAGE: &str = "usage: kush mir <file> [--stats] [--check] [--release] [--backend cranelift|llvm] [--target-cpu baseline|native] [--deferred-overflow|--no-deferred-overflow]";
     let Some(path) = args.first() else {
         return Err((2, USAGE.into()));
     };
     let mut stats = false;
+    let mut check = false;
     let mut codegen = kush::native::CodegenOptions::default();
     let mut index = 1;
     while index < args.len() {
         if args[index] == "--stats" {
             stats = true;
+        } else if args[index] == "--check" {
+            check = true;
         } else if !codegen_argument(args, &mut index, &mut codegen, "mir")? {
             return Err((
                 2,
@@ -158,6 +162,15 @@ fn mir_command(args: &[OsString], out: &mut impl Write) -> Result<u8, (u8, Strin
             sources.map_or_else(|| e.render(&name, &source), |s| s.render(&e)),
         )
     })?;
+    // `--check`: the borrow checker's MIR, built before suspension lowering
+    // (FND-BORROWCK-MIR).
+    if check {
+        let checked = kush::executable::check_program_unlowered(&program)
+            .map_err(|e| (1, program.sources.render(&e)))?;
+        let text = kush::mir::check_dump(&checked);
+        out.write_all(text.as_bytes()).map_err(output_error)?;
+        return Ok(0);
+    }
     let checked =
         kush::executable::check_program(&program).map_err(|e| (1, program.sources.render(&e)))?;
     let text = if stats {

@@ -138,6 +138,38 @@ A view `&v[i..j]` becomes a `Ref` of `v` followed by the view builtin,
 `view<'a>(&'a Vec<E>, ..) -> &'a [E]`. Staged and generated functions are
 checked as well, wherever `ownership::check_generated` runs today.
 
+### As built: BORROWCK-MIR
+
+`mir::build::build_check` builds the check MIR. Its input is the tree
+before `suspend::lower`, which `executable::check_program_unlowered` returns.
+The design's table differs in these ways:
+
+- **Side tables, not new IR forms.** `mir::CheckInfo` records the
+  following by position, so the shared `Body`, `Rvalue`, `StatementKind` and
+  `TerminatorKind` are unchanged and the backends never see any of it. No
+  pass runs on a check body (not even drop-flag elimination or copy
+  propagation), so positions stay valid.
+  - **Loans:** each `Ref`, view and element address, with its kind and
+    path, by its statement. The kind comes from the destination's
+    reference type. The path is the local, `Deref`, `Field` word range,
+    `Index`, `ConstIndex` or `Subrange`.
+  - **Storage ends:** at each tree block's end, and on every `break`,
+    `continue` and `return` that leaves the scope.
+  - **Suspension points:** the block after each `Suspend`'s handler call,
+    with the locals bound inside its suspendable body. A `Suspendable` body
+    runs inline.
+- **Moved to BORROWCK-LOANS**, which needs REF-TYPE-SLOTS anyway:
+  - two-phase borrows (every exclusive borrow is plain `Exclusive` here);
+  - `Index`'s `distinct-from` list;
+  - region slots on locals, and builtin region signatures.
+- **Not yet covered:** programs that stage code, and storage ends of
+  `match` arm bindings.
+
+`kush mir FILE --check` prints a check body, then its loans, storage ends
+and suspension points as comments. With `KUSH_CHECK_MIR=1`, every checked
+program builds the check MIR of every function and fails to compile if one
+does not build. The whole suite passes with it on.
+
 ## 5. Origins are sets of loans
 
 The model is Polonius's, not NLL's. An origin is the set of loans that a

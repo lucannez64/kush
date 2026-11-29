@@ -1850,6 +1850,31 @@ fn check_loaded_program(program: &crate::program::Program) -> Result<Executable>
     check_program_unstaged(program, &[], true, false).map(|(executable, _)| executable)
 }
 
+/// A program checked without suspension lowering, so handled bodies keep
+/// their `Suspendable` form (the check MIR's input, FND-BORROWCK-MIR). Not
+/// for running, and not for programs that stage code.
+pub fn check_program_unlowered(program: &crate::program::Program) -> Result<Executable> {
+    let program = if crate::staging::prepare(program)?.is_some() {
+        return Err(Diagnostic::new(
+            Span::default(),
+            "the check MIR does not cover programs that stage code yet",
+        ));
+    } else {
+        program
+    };
+    let executable = check_program_unstaged(program, &[], false, false)?.0;
+    if executable.needs_scheduler && executable.sched_loop.is_none() {
+        return Ok(check_program_unstaged(
+            &program.with_std_module(&["std", "sched"])?,
+            &[],
+            false,
+            false,
+        )?
+        .0);
+    }
+    Ok(executable)
+}
+
 fn check_program_unstaged(
     source_program: &crate::program::Program,
     stage_entries: &[crate::staging::Entry],
@@ -3031,6 +3056,16 @@ fn check_program_pass(
     crate::suspend::mark_abort_calls(&mut executable)?;
     crate::ownership::check(&mut executable)?;
     crate::grades::check(&executable)?;
+    // FND-BORROWCK-MIR: with KUSH_CHECK_MIR=1, the check MIR must build for
+    // every function, before suspension lowering rewrites handled bodies.
+    if std::env::var_os("KUSH_CHECK_MIR").is_some_and(|value| value == "1") {
+        crate::mir::check_all(&executable).map_err(|reason| {
+            Diagnostic::new(
+                Span::default(),
+                format!("internal error: the check MIR does not build: {reason}"),
+            )
+        })?;
+    }
     if lower_suspensions {
         crate::suspend::lower(&mut executable)?;
     }

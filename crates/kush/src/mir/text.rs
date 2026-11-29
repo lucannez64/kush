@@ -90,6 +90,52 @@ pub(crate) fn print(body: &Body) -> String {
     out
 }
 
+/// The borrow checker's side information of a check body
+/// (FND-BORROWCK-MIR), as comments after the body: `bbN[i]` is before
+/// statement `i` of block `N`.
+pub(crate) fn print_check(info: &super::CheckInfo) -> String {
+    use super::{Borrow, PathStep};
+    let mut out = String::new();
+    for ((block, index), loan) in &info.loans {
+        let mut path = format!("_{}", loan.path.local);
+        for step in &loan.path.steps {
+            path.push_str(&match step {
+                PathStep::Deref => ".*".to_owned(),
+                PathStep::Field { offset, words } => format!(".[{offset}..{}]", offset + words),
+                PathStep::Index(operand) => format!("[{}]", operand_text(*operand)),
+                PathStep::ConstIndex(value) => format!("[{value}]"),
+                PathStep::Subrange => "[..]".to_owned(),
+            });
+        }
+        let kind = match loan.borrow {
+            Borrow::Shared => "shared",
+            Borrow::Exclusive => "exclusive",
+        };
+        let _ = writeln!(out, "// loan bb{block}[{index}]: {kind} {path}");
+    }
+    for ((block, index), locals) in &info.storage_dead {
+        let locals = locals
+            .iter()
+            .map(|local| format!("_{local}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = writeln!(out, "// storage dead bb{block}[{index}]: {locals}");
+    }
+    for (block, suspension) in &info.suspends {
+        let locals = info.suspendables[suspension.body]
+            .iter()
+            .map(|local| format!("_{local}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = writeln!(
+            out,
+            "// suspend before bb{block}: point {}, body {} locals [{locals}]",
+            suspension.point, suspension.body
+        );
+    }
+    out
+}
+
 fn span(span: Span) -> String {
     format!("@{}..{}", span.start, span.end)
 }

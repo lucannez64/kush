@@ -524,7 +524,10 @@ pub(crate) enum Callee {
     PrintInt(IntKind),
     /// A builtin operation, by its index in the body's [`Builtins`], with
     /// what a loop pass knows about the call.
-    Builtin { index: usize, hint: CallHint },
+    Builtin {
+        index: usize,
+        hint: CallHint,
+    },
     /// A `fn` or `once fn` value.
     Indirect(Operand),
 }
@@ -585,7 +588,10 @@ pub(crate) enum Bound {
     Product(Box<Bound>, Box<Bound>),
     /// Every prefix sum of a reduction: its entry magnitude word (by
     /// index) and the bounds of its terms.
-    Accumulated { entry: usize, operands: Vec<Bound> },
+    Accumulated {
+        entry: usize,
+        operands: Vec<Bound>,
+    },
 }
 
 /// A computation of a deferred loop's frame.
@@ -883,6 +889,105 @@ pub(crate) fn optimize(
         slice_layout::version(program, body, &deferred);
         bounds::mark(body);
     }
+}
+
+/// What the borrow checker needs beyond the MIR (FND-BORROWCK-MIR,
+/// docs/reference-types.md section 4), by position in a check MIR body.
+///
+/// A check body is built from the checked tree before `suspend::lower`, and
+/// no pass rewrites it, so positions stay valid. A position `(block, index)`
+/// is before statement `index`, or before the terminator when `index` is
+/// the number of statements. The shared MIR types are unchanged, so the
+/// backends never see any of this.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CheckInfo {
+    /// The loan each borrowing statement creates: a `Ref`, a view or an
+    /// element address, by the position of that statement.
+    pub loans: std::collections::BTreeMap<(BlockId, usize), Loan>,
+    /// Locals whose storage ends at a position: a block's end, and every
+    /// `break`, `continue` and `return` that leaves their scope.
+    pub storage_dead: std::collections::BTreeMap<(BlockId, usize), Vec<LocalId>>,
+    /// Suspension points: the block that continues after the handler call of
+    /// a `Suspend`, with that point.
+    pub suspends: std::collections::BTreeMap<BlockId, Suspension>,
+    /// For each suspendable body, the locals bound inside it: a loan on one
+    /// of them must not be live across its suspension points.
+    pub suspendables: Vec<Vec<LocalId>>,
+}
+
+/// A loan: its kind and the storage it borrows.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Loan {
+    pub borrow: Borrow,
+    pub path: BorrowPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Borrow {
+    Shared,
+    Exclusive,
+}
+
+/// The storage a loan borrows: a local, then projections into it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BorrowPath {
+    pub local: LocalId,
+    pub steps: Vec<PathStep>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PathStep {
+    /// Through the reference or view the path so far holds.
+    Deref,
+    /// The words `offset..offset + words`.
+    Field { offset: usize, words: usize },
+    /// One element at a dynamic index.
+    Index(Operand),
+    /// One element at a constant index.
+    ConstIndex(i64),
+    /// A range of elements (a view); it overlaps every element.
+    Subrange,
+}
+
+/// One suspension point and the suspendable body it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Suspension {
+    pub point: usize,
+    pub body: usize,
+}
+
+/// The check MIR of every function of a program checked without
+/// suspension lowering ([`crate::executable::check_program_unlowered`]), as
+/// text: each body, then its loans, storage ends and suspension points.
+pub fn check_dump(program: &Executable) -> String {
+    let mut out = String::new();
+    for index in 0..program.functions.len() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("// function {index}\n"));
+        match build::build_check(program, index) {
+            Ok((body, info)) => {
+                out.push_str(&text::print(&body));
+                out.push_str(&text::print_check(&info));
+            }
+            Err(reason) => {
+                let name = &program.functions[index].name;
+                out.push_str(&format!("// fn {name}: not lowered: {reason}\n"));
+            }
+        }
+    }
+    out
+}
+
+/// Build the check MIR of every function (FND-BORROWCK-MIR): the first
+/// function it fails for, with the reason.
+pub(crate) fn check_all(program: &Executable) -> Result<usize, String> {
+    for index in 0..program.functions.len() {
+        build::build_check(program, index)
+            .map_err(|reason| format!("fn {}: {reason}", program.functions[index].name))?;
+    }
+    Ok(program.functions.len())
 }
 
 /// How many functions [`build`] covers, as `(built, total)`.

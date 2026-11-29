@@ -13,9 +13,29 @@ use crate::executable::Statement as TreeStatement;
 use crate::executable::{Expr, ExprKind, Function, Pattern, Target};
 
 pub(crate) fn build(program: &Executable, index: usize) -> Result<Body, String> {
+    build_with(program, index, false).map(|(body, _)| body)
+}
+
+/// The check MIR of a function (FND-BORROWCK-MIR): built from the tree before
+/// suspension lowering, with the borrow checker's side information, and
+/// without the drop-flag and copy-propagation passes, so its positions are
+/// the builder's.
+pub(crate) fn build_check(
+    program: &Executable,
+    index: usize,
+) -> Result<(Body, super::CheckInfo), String> {
+    build_with(program, index, true).map(|(body, info)| (body, info.unwrap_or_default()))
+}
+
+fn build_with(
+    program: &Executable,
+    index: usize,
+    check: bool,
+) -> Result<(Body, Option<super::CheckInfo>), String> {
     let function = &program.functions[index];
     eligible(program, function)?;
     let mut builder = Builder {
+        check: check.then(CheckState::default),
         program,
         function,
         resources: Vec::new(),
@@ -67,6 +87,7 @@ pub(crate) fn build(program: &Executable, index: usize) -> Result<Body, String> 
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let info = builder.check.map(|state| state.info);
     let mut body = Body {
         name: function.name.clone(),
         parameters: function.parameters,
@@ -76,9 +97,21 @@ pub(crate) fn build(program: &Executable, index: usize) -> Result<Body, String> 
         builtins: Builtins(builder.builtins),
         coercions: Coercions(builder.coercions),
     };
-    super::drop_flags::eliminate(&mut body);
-    super::copy_prop::propagate(&mut body);
-    Ok(body)
+    if info.is_none() {
+        super::drop_flags::eliminate(&mut body);
+        super::copy_prop::propagate(&mut body);
+    }
+    Ok((body, info))
+}
+
+/// The check build's state (FND-BORROWCK-MIR).
+#[derive(Default)]
+struct CheckState {
+    info: super::CheckInfo,
+    /// The locals bound in each enclosing tree block, innermost last.
+    scopes: Vec<Vec<LocalId>>,
+    /// The enclosing suspendable bodies, by index into `info.suspendables`.
+    suspendables: Vec<usize>,
 }
 
 /// A one-word value with no ownership.
@@ -293,6 +326,9 @@ struct Abort {
 }
 
 struct Loop {
+    /// The check build's scope depth at the loop: a `break` or `continue`
+    /// ends the storage of the scopes inside it.
+    scopes: usize,
     head: BlockId,
     /// The handler-stack depth on entry (see [`Region::depth`]).
     depth: Option<LocalId>,
@@ -328,6 +364,8 @@ struct Builder<'a> {
     /// The function installs dynamic handler frames (the native frame
     /// setup then restores the entry depth on every return).
     installs_handlers: bool,
+    /// Present for a check build (FND-BORROWCK-MIR).
+    check: Option<CheckState>,
 }
 
 impl Builder<'_> {
@@ -356,10 +394,134 @@ impl Builder<'_> {
     }
     fn store(&mut self, place: Place, rvalue: Rvalue, span: Span) {
         let block = self.current.expect("an assignment in reachable code");
+        if self.check.is_some()
+            && !place.deref
+            && place.field.is_none()
+            && let Some(loan) = self.loan_of(place.local, &rvalue)
+        {
+            let index = self.blocks[block].statements.len();
+            let state = self.check.as_mut().expect("a check build");
+            state.info.loans.insert((block, index), loan);
+        }
         self.blocks[block].statements.push(Statement {
             kind: StatementKind::Assign(place, rvalue),
             span,
         });
+    }
+    /// The check build's scope depth (0 for a backend build).
+    fn check_depth(&self) -> usize {
+        self.check.as_ref().map_or(0, |state| state.scopes.len())
+    }
+    /// A local bound in the innermost tree block, and so in every enclosing
+    /// suspendable body.
+    fn note_scope_local(&mut self, slot: LocalId) {
+        if let Some(state) = &mut self.check {
+            if let Some(scope) = state.scopes.last_mut() {
+                scope.push(slot);
+            }
+            for body in &state.suspendables {
+                state.info.suspendables[*body].push(slot);
+            }
+        }
+    }
+    /// The storage of the locals of the scopes from `depth` inward ends
+    /// here.
+    fn end_scopes(&mut self, depth: usize) {
+        let Some(block) = self.current else {
+            return;
+        };
+        let index = self.blocks[block].statements.len();
+        if let Some(state) = &mut self.check {
+            let dead = state.scopes[depth.min(state.scopes.len())..]
+                .iter()
+                .flatten()
+                .rev()
+                .copied()
+                .collect::<Vec<_>>();
+            if !dead.is_empty() {
+                state
+                    .info
+                    .storage_dead
+                    .entry((block, index))
+                    .or_default()
+                    .extend(dead);
+            }
+        }
+    }
+    /// The path of the storage a place names.
+    fn path_of_place(&self, place: Place) -> super::BorrowPath {
+        let mut steps = Vec::new();
+        if place.deref {
+            steps.push(super::PathStep::Deref);
+        }
+        if let Some(field) = place.field {
+            steps.push(super::PathStep::Field {
+                offset: field.offset,
+                words: self.program.width(field.ty),
+            });
+        }
+        super::BorrowPath {
+            local: place.local,
+            steps,
+        }
+    }
+    /// The path an operand borrows from: its place, through it when it holds
+    /// a reference or view.
+    fn path_of_operand(&self, operand: Operand) -> Option<super::BorrowPath> {
+        let (Operand::Copy(place) | Operand::Move(place)) = operand else {
+            return None;
+        };
+        let mut path = self.path_of_place(place);
+        let ty = match place.field {
+            Some(field) => field.ty,
+            None if place.deref => return Some(path),
+            None => self.locals[place.local].ty,
+        };
+        if ty.is_ref() || ty.is_view() {
+            path.steps.push(super::PathStep::Deref);
+        }
+        Some(path)
+    }
+    /// The loan an assignment of `rvalue` to `destination` creates: a
+    /// reference, a view or an element address, shared or exclusive as the
+    /// destination's type is.
+    fn loan_of(&self, destination: LocalId, rvalue: &Rvalue) -> Option<super::Loan> {
+        use super::PathStep;
+        let ty = self.locals[destination].ty;
+        let borrow = if matches!(ty, Type::RefMut(_) | Type::SliceMut(_) | Type::StrMut) {
+            super::Borrow::Exclusive
+        } else {
+            super::Borrow::Shared
+        };
+        let index = |operand: &Operand| match *operand {
+            Operand::Constant(value, _) => PathStep::ConstIndex(value),
+            other => PathStep::Index(other),
+        };
+        let path = match rvalue {
+            Rvalue::Ref(place) => self.path_of_place(*place),
+            Rvalue::View { source, .. } => {
+                let mut path = match *source {
+                    ViewSource::Array(local) => super::BorrowPath {
+                        local,
+                        steps: Vec::new(),
+                    },
+                    ViewSource::Value(operand) => self.path_of_operand(operand)?,
+                    ViewSource::DynArray(place) => self.path_of_place(place),
+                };
+                path.steps.push(PathStep::Subrange);
+                path
+            }
+            Rvalue::ElementAddress(base, at) => {
+                let mut path = match base {
+                    ElementBase::Slice(operand) => self.path_of_operand(*operand)?,
+                    ElementBase::Stored(place) => self.path_of_place(*place),
+                };
+                path.steps.push(index(at));
+                path
+            }
+            _ => return None,
+        };
+        Some(super::Loan { borrow, path })
     }
     fn terminate(&mut self, kind: TerminatorKind, span: Span) {
         let block = self.current.take().expect("a terminator in reachable code");
@@ -671,7 +833,25 @@ impl Builder<'_> {
         self.in_cleanup = false;
     }
 
+    /// A tree block. A check build also records where the storage of its
+    /// locals ends.
     fn block(&mut self, block: &crate::executable::Block) -> Result<Option<Operand>, String> {
+        let depth = self.check_depth();
+        if let Some(state) = &mut self.check {
+            state.scopes.push(Vec::new());
+        }
+        let value = self.block_inner(block);
+        if self.check.is_some() {
+            if matches!(value, Ok(Some(_))) {
+                self.end_scopes(depth);
+            }
+            if let Some(state) = &mut self.check {
+                state.scopes.truncate(depth);
+            }
+        }
+        value
+    }
+    fn block_inner(&mut self, block: &crate::executable::Block) -> Result<Option<Operand>, String> {
         let mut slots = Vec::new();
         for statement in &block.statements {
             match statement {
@@ -694,10 +874,14 @@ impl Builder<'_> {
                     self.initialize(*slot, value, expr.span);
                     self.activate_local(*slot, expr.span);
                     slots.push(*slot);
+                    self.note_scope_local(*slot);
                 }
                 // A temporary owner's storage: initialized where it is
                 // used (`InitOwner`), cleaned up at the end of this block.
-                TreeStatement::Declare(slot) => slots.push(*slot),
+                TreeStatement::Declare(slot) => {
+                    slots.push(*slot);
+                    self.note_scope_local(*slot);
+                }
                 TreeStatement::Expr(expr) => {
                     if self.expr(expr)?.is_none() {
                         return Ok(None);
@@ -1482,6 +1666,14 @@ impl Builder<'_> {
                 return self.task(expr, op, Some(task), true);
             }
             ExprKind::Region { body, finish } => return self.region(expr, body, finish.as_deref()),
+            // The check build sees handled bodies before suspension lowering:
+            // the body runs inline, and each point is its handler call.
+            ExprKind::Suspendable(suspendable) if self.check.is_some() => {
+                return self.suspendable(suspendable);
+            }
+            ExprKind::Suspend { point, call, .. } if self.check.is_some() => {
+                return self.suspension(*point, call);
+            }
             ExprKind::RegionExit {
                 value,
                 finish,
@@ -1801,6 +1993,7 @@ impl Builder<'_> {
                     span,
                 );
                 self.loops.push(Loop {
+                    scopes: self.check_depth(),
                     head,
                     depth,
                     exit: Some(exit),
@@ -1822,6 +2015,7 @@ impl Builder<'_> {
                 self.enter(head);
                 let result = self.result_temp(expr.ty);
                 self.loops.push(Loop {
+                    scopes: self.check_depth(),
                     head,
                     depth,
                     exit: None,
@@ -1856,6 +2050,7 @@ impl Builder<'_> {
                     .len()
                     .checked_sub(1)
                     .ok_or("a break outside a loop")?;
+                self.end_scopes(self.loops[scope].scopes);
                 self.restore_depth(self.loops[scope].depth, span);
                 let mut exit = self.loops[scope].exit;
                 self.goto_join(&mut exit, span);
@@ -1867,7 +2062,8 @@ impl Builder<'_> {
                     self.cleanup_resource(Some(*id), span);
                 }
                 let scope = self.loops.last().ok_or("a continue outside a loop")?;
-                let (head, depth) = (scope.head, scope.depth);
+                let (head, depth, scopes) = (scope.head, scope.depth, scope.scopes);
+                self.end_scopes(scopes);
                 self.restore_depth(depth, span);
                 self.goto(head, span);
                 return Ok(None);
@@ -1877,12 +2073,45 @@ impl Builder<'_> {
                     return Ok(None);
                 };
                 self.consume(value);
+                self.end_scopes(0);
                 self.return_value(operand, span);
                 return Ok(None);
             }
             ExprKind::Call(target, args) => return self.call(expr, target, args),
             other => return Err(variant_name(other)),
         }))
+    }
+
+    /// A suspendable body in a check build: its block, with the locals bound
+    /// inside recorded for its suspension points.
+    fn suspendable(
+        &mut self,
+        suspendable: &crate::executable::Suspendable,
+    ) -> Result<Option<Operand>, String> {
+        let state = self.check.as_mut().expect("a check build");
+        let index = state.info.suspendables.len();
+        state.info.suspendables.push(Vec::new());
+        state.suspendables.push(index);
+        let value = self.block(&suspendable.body);
+        if let Some(state) = &mut self.check {
+            state.suspendables.pop();
+        }
+        value
+    }
+    /// A suspension point in a check build: the handler call, and the block
+    /// after it marked as following the point.
+    fn suspension(&mut self, point: usize, call: &Expr) -> Result<Option<Operand>, String> {
+        let value = self.expr(call)?;
+        if let Some(block) = self.current
+            && let Some(state) = &mut self.check
+            && let Some(&body) = state.suspendables.last()
+        {
+            state
+                .info
+                .suspends
+                .insert(block, super::Suspension { point, body });
+        }
+        Ok(value)
     }
 
     /// An allocator or arena operation on its children, consuming those

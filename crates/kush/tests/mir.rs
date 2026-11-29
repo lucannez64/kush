@@ -753,3 +753,96 @@ fn keep_proved_checks_restores_the_checks_proofs_removed() {
         assert_eq!(kush("run", keep).status.code(), Some(58), "keep: {keep}");
     }
 }
+
+/// FND-BORROWCK-MIR: the check MIR, built before suspension lowering.
+fn check_text(source: &str) -> String {
+    let program =
+        kush::program::load_source("<input>", source).unwrap_or_else(|(_, e)| panic!("{e:?}"));
+    let checked = executable::check_program_unlowered(&program).unwrap();
+    kush::mir::check_dump(&checked)
+}
+
+fn check_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| line.starts_with("// "))
+        .collect()
+}
+
+#[test]
+fn the_check_mir_records_loans_and_storage_ends() {
+    let text = check_text(
+        "struct P { a: i64, b: i64 }
+        fn view(v: &[i64]) -> i64 ! {} { let s = &v[1..]; s.len() }
+        fn main() -> i64 ! {alloc} {
+            let mut p = P { a: 1, b: 2 };
+            let r = &mut p.b;
+            *r = 5;
+            let mut v: Vec<i64> = Vec.new();
+            v.push(1);
+            let mut i = 0;
+            while true {
+                let w = &v;
+                if i > 1 { break; }
+                i = i + Vec.len(w);
+            }
+            view(&v[..]) + p.a
+        }",
+    );
+    let lines = check_lines(&text);
+    let has = |needle: &str| lines.iter().any(|line| line.contains(needle));
+    // A view of a view borrows through it; a field reference borrows the
+    // field's words, exclusively.
+    assert!(has("loan bb0[0]: shared _0.*[..]"), "{text}");
+    assert!(has(": exclusive _0.[1..2]"), "{text}");
+    // `let w = &v` borrows the whole vector; `break` ends `w`'s storage, and
+    // the function's end ends every local's.
+    assert!(lines.iter().any(|l| l.ends_with(": shared _2")), "{text}");
+    assert!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("// storage dead"))
+            .count()
+            >= 3,
+        "{text}"
+    );
+}
+
+#[test]
+fn the_check_mir_keeps_suspension_points() {
+    let text = check_text(
+        "effect Ask: i64 -> i64;
+        fn main() -> i64 ! {alloc} {
+            handle Ask: i64 -> i64 with fn(x: i64, resume: linear once fn(i64) -> i64 ! {}) -> i64 ! {} {
+                resume(x + 1) + 0
+            } {
+                let a = 3;
+                let b = perform Ask(a);
+                a + b
+            }
+        }",
+    );
+    let suspend = check_lines(&text)
+        .into_iter()
+        .find(|line| line.starts_with("// suspend before"))
+        .unwrap_or_else(|| panic!("{text}"));
+    // The handled body's locals are the ones a loan must not keep across
+    // the point.
+    assert!(suspend.contains("body 0 locals [_"), "{suspend}");
+    // The backend MIR of the same program has no such point: it is lowered.
+    let lowered = kush::mir::dump(
+        &executable::check(
+            "effect Ask: i64 -> i64;
+            fn main() -> i64 ! {alloc} {
+                handle Ask: i64 -> i64 with fn(x: i64, resume: linear once fn(i64) -> i64 ! {}) -> i64 ! {} {
+                    resume(x + 1) + 0
+                } {
+                    let a = 3;
+                    let b = perform Ask(a);
+                    a + b
+                }
+            }",
+        )
+        .unwrap(),
+    );
+    assert!(!lowered.contains("// suspend"), "{lowered}");
+}
