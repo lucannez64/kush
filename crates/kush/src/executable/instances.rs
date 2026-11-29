@@ -793,6 +793,9 @@ impl<'a> Functions<'a> {
             }
         }
         let mut lifetime_bounds = build_lifetime_bounds(&f.lifetimes)?;
+        // R4 (docs/reference-types.md section 9): what the signature itself
+        // declares, to tell inferred bounds apart.
+        let declared_bounds = close_lifetime_bounds(lifetime_bounds.clone());
         for p in f.parameters.iter().filter(|p| !p.erased) {
             let (ty, grade) = split_grade(&p.ty);
             if !matches!(ty.kind, ast::TypeKind::Capability { .. }) {
@@ -1623,6 +1626,72 @@ impl<'a> Functions<'a> {
                     .collect(),
             })
         };
+        // R4: only a private free function infers outlives bounds from its
+        // body; a method's, public or exported function's bounds are part of
+        // its interface, so a change to its body cannot change its callers.
+        // A bound on an elided result lifetime is still inferred everywhere:
+        // the explicit form of a result drawn from several inputs through
+        // recursion is not checkable before the loan-set borrow checker
+        // (FND-BORROWCK-LOANS), so requiring it would reject such programs.
+        let elided = |lifetime: &String| lifetime.starts_with('<');
+        if !self.bound_inferable.contains(&binding)
+            && let Some((long, short)) = lifetime_bounds.iter().find(|bound| {
+                bound.0 != bound.1
+                    && !elided(&bound.0)
+                    && !elided(&bound.1)
+                    && !declared_bounds.contains(*bound)
+            })
+        {
+            return Err(Diagnostic::new(
+                declared.span,
+                format!(
+                    "'{name}' needs the outlives bound '{long}: '{short}', and a method, public or exported function declares its bounds: write <'{long}: '{short}, ..>"
+                ),
+            ));
+        }
+        // FND-REF-TYPE-SLOTS: with KUSH_CHECK_SLOTS=1, the region slots of
+        // the signature agree with the lifetime tables beside them.
+        if std::env::var_os("KUSH_CHECK_SLOTS").is_some_and(|value| value == "1") {
+            let regions = crate::runtime_types::FnRegions::of(
+                types,
+                &parameters,
+                &parameter_lifetimes,
+                result,
+                result_lifetime.as_ref(),
+                &lifetime_bounds,
+            );
+            let slots_error = |what: String| {
+                Diagnostic::new(
+                    declared.span,
+                    format!("internal error: the region slots of '{name}' disagree: {what}"),
+                )
+            };
+            for (index, ty) in parameters.iter().enumerate() {
+                let outer = parameter_lifetimes.get(index).cloned().flatten();
+                crate::runtime_types::check_slots(types, *ty, outer.as_deref())
+                    .map_err(slots_error)?;
+            }
+            crate::runtime_types::check_slots(types, result, result_lifetime.as_deref())
+                .map_err(slots_error)?;
+            // A bound may also relate a declared lifetime no slot uses, an
+            // intermediate one as in `'long: 'middle, 'middle: 'short`.
+            let named = regions
+                .parameters
+                .iter()
+                .flatten()
+                .chain(&regions.result)
+                .flatten()
+                .chain(f.lifetimes.iter().map(|lifetime| &lifetime.name))
+                .collect::<BTreeSet<_>>();
+            if let Some((long, short)) = regions.bounds.iter().find(|(long, short)| {
+                long != short && (!named.contains(long) || !named.contains(short))
+            }) {
+                return Err(slots_error(format!(
+                    "the bound '{long}: '{short} relates a lifetime no slot names ({:?})",
+                    named
+                )));
+            }
+        }
         let index = self.signatures.len();
         self.signatures.push(Signature {
             call_contract,

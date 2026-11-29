@@ -1436,6 +1436,9 @@ struct Functions<'a> {
     private_operations: usize,
     /// FND-ROWS-INFER: private functions that omit their row.
     inferred_rows: BTreeSet<BindingId>,
+    /// R4 (FND-REF-TYPE-SLOTS): private free functions, which may infer
+    /// outlives bounds from their bodies; every other function declares them.
+    bound_inferable: BTreeSet<BindingId>,
     /// FND-ROWS-INFER: the rows assumed and found by this pass.
     rows: &'a mut RowInference,
     /// FND-ROWS-INFER: functions with an instance body checked (or being
@@ -2009,6 +2012,7 @@ fn check_program_pass(
         dynamic_dispatch: BTreeMap::new(),
         private_operations: 0,
         inferred_rows: BTreeSet::new(),
+        bound_inferable: BTreeSet::new(),
         rows,
         checked_bodies: BTreeSet::new(),
         body_refs: BTreeMap::new(),
@@ -2240,6 +2244,12 @@ fn check_program_pass(
         if f.total {
             // Checked by the logical kernel above and erased from runtime IR.
             continue;
+        }
+        // R4: the same functions may infer their outlives bounds.
+        if !declaration.public && f.foreign.is_none() && f.export.is_none() {
+            functions
+                .bound_inferable
+                .insert(resolution.declarations[&span.start]);
         }
         // FND-ROWS-INFER: only a private function may omit its row; every
         // other row is a contract its callers outside the module rely on.

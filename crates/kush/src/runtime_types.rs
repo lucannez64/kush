@@ -6744,6 +6744,173 @@ pub(crate) fn has_borrow(types: &Types<'_>, ty: Type) -> bool {
     }
     go(types, ty, &mut BTreeSet::new())
 }
+/// FND-REF-TYPE-SLOTS (docs/reference-types.md section 3): the region slots
+/// of a type, in their canonical order, each named by the lifetime today's
+/// tables give it, or `None` where none does (an elided lifetime):
+///
+/// - a reference: `outer` (its own lifetime), then its pointee's slots;
+/// - a nominal record or enum: its lifetime arguments, then its type
+///   arguments' slots;
+/// - a structural record: each field's slots, named by its field lifetime;
+/// - `Vec`, `Box` and the other containers, `Task`: their element's slots;
+/// - an `Annotated` element: its inner reference, named by its label;
+/// - a union: its alternatives' slots, in normalized order.
+///
+/// Arrows bind their own lifetimes and have none.
+pub(crate) fn region_slots(
+    types: &Types<'_>,
+    ty: Type,
+    outer: Option<&str>,
+) -> Vec<Option<String>> {
+    fn go(
+        types: &Types<'_>,
+        ty: Type,
+        outer: Option<String>,
+        out: &mut Vec<Option<String>>,
+        visiting: &mut Vec<Type>,
+    ) {
+        if visiting.contains(&ty) {
+            return;
+        }
+        visiting.push(ty);
+        match ty {
+            Type::Ref(_, pointee) => {
+                out.push(outer);
+                match pointee {
+                    Pointee::Value(p) | Pointee::Elements(p) => {
+                        go(types, types.pointees[p], None, out, visiting)
+                    }
+                    Pointee::Text => {}
+                }
+            }
+            Type::Annotated(p, label) => go(
+                types,
+                types.pointees[p],
+                types.reference_label_name(label),
+                out,
+                visiting,
+            ),
+            Type::Box(p)
+            | Type::ArenaBox(p)
+            | Type::Vec(p)
+            | Type::AllocBox(p)
+            | Type::AllocVec(p)
+            | Type::Task(p)
+            | Type::Thread(p) => go(types, types.pointees[p], None, out, visiting),
+            Type::Enum(id) | Type::Variants(id, _) => {
+                let layout = &types.enums[id];
+                if layout.structural {
+                    let fields = layout
+                        .variants
+                        .first()
+                        .map(|v| v.fields.clone())
+                        .unwrap_or_default();
+                    for (index, field) in fields.into_iter().enumerate() {
+                        let name = layout.field_lifetimes.get(index).cloned().flatten();
+                        go(types, field, name, out, visiting);
+                    }
+                } else {
+                    out.extend(layout.lifetimes.iter().cloned().map(Some));
+                    for argument in layout.arguments.clone() {
+                        go(types, argument, None, out, visiting);
+                    }
+                }
+            }
+            Type::Union(id) => {
+                for member in types.unions[id].members.clone() {
+                    go(types, member, None, out, visiting);
+                }
+            }
+            _ => {}
+        }
+        visiting.pop();
+    }
+    let mut out = Vec::new();
+    go(
+        types,
+        ty,
+        outer.map(str::to_owned),
+        &mut out,
+        &mut Vec::new(),
+    );
+    out
+}
+
+/// A signature's region slots (FND-REF-TYPE-SLOTS): each runtime
+/// parameter's and the result's, and its outlives bounds. The borrow checker
+/// (FND-BORROWCK-LOANS) reads a function's universal regions from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FnRegions {
+    pub parameters: Vec<Vec<Option<String>>>,
+    pub result: Vec<Option<String>>,
+    pub bounds: BTreeSet<(String, String)>,
+}
+
+impl FnRegions {
+    pub(crate) fn of(
+        types: &Types<'_>,
+        parameters: &[Type],
+        parameter_lifetimes: &[Option<String>],
+        result: Type,
+        result_lifetime: Option<&String>,
+        bounds: &BTreeSet<(String, String)>,
+    ) -> Self {
+        FnRegions {
+            parameters: parameters
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| {
+                    let outer = parameter_lifetimes.get(index).cloned().flatten();
+                    region_slots(types, *ty, outer.as_deref())
+                })
+                .collect(),
+            result: region_slots(types, result, result_lifetime.map(String::as_str)),
+            bounds: bounds.clone(),
+        }
+    }
+}
+
+/// `KUSH_CHECK_SLOTS=1` (FND-REF-TYPE-SLOTS): region slots agree with the
+/// tables they replace. A type has slots exactly when it holds a borrow, and
+/// a borrowed record's slots name every lifetime its field leaves carry.
+pub(crate) fn check_slots(
+    types: &Types<'_>,
+    ty: Type,
+    outer: Option<&str>,
+) -> std::result::Result<(), String> {
+    let slots = region_slots(types, ty, outer);
+    if slots.is_empty() == has_borrow(types, ty) {
+        return Err(format!(
+            "{} has {} region slots, but {}",
+            types.name(ty),
+            slots.len(),
+            if slots.is_empty() {
+                "holds a borrow"
+            } else {
+                "holds none"
+            }
+        ));
+    }
+    if is_borrowed_record(types, ty) {
+        let named = slots.iter().flatten().cloned().collect::<BTreeSet<_>>();
+        let leaves = borrow_leaves(types, ty).map_err(|error| error.message)?;
+        if let Some(leaf) = leaves.iter().find(|leaf| {
+            leaf.lifetime
+                .as_ref()
+                .is_some_and(|name| !named.contains(name))
+        }) {
+            return Err(format!(
+                "{}: the field leaf {:?} has lifetime {:?}, which no region slot names ({:?})",
+                types.name(ty),
+                leaf.path,
+                leaf.lifetime,
+                slots
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Metadata exclusions apply through owned wrappers and nominal aggregates,
 /// not only to the immediate field. Slice pointees describe borrowed storage,
 /// rather than metadata stored by value, and are checked by slice validation.

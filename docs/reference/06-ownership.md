@@ -211,6 +211,26 @@ fn main() -> i64 ! {} { 0 }
 // error: no borrowed input
 ```
 
+A private free function may leave out an outlives bound its body needs: the
+compiler infers it from the body and checks it at every call. Methods and
+public or exported functions write their bounds, so a change to the body
+cannot change what callers must provide:
+
+```kush reject
+struct Point { x: i64 }
+struct Store { tag: i64 }
+impl Store {
+    fn put<'a, 'b>(self: Store, values: Vec<&'a Point>, p: &'b Point, n: i64) -> Vec<&'a Point> ! {alloc} {
+        if n > 0 { self.put(values, p, n - 1) } else { Vec.push(values, p) }
+    }
+}
+fn main() -> i64 ! {} { 0 }
+// error: needs the outlives bound 'b: 'a', and a method, public or exported function declares its bounds
+```
+
+With `fn put<'a, 'b: 'a>(..)` the method is accepted. A result lifetime left
+out (elided) is still inferred for every function.
+
 ## Borrowed records
 
 A record may declare lifetime parameters and store borrows in its fields.

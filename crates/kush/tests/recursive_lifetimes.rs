@@ -1259,12 +1259,12 @@ fn main() -> i64 ! {} {
 }
 
 #[test]
-fn inherent_methods_publish_inferred_container_write_requirements() {
+fn inherent_methods_declare_their_container_write_requirements() {
     agrees(
         r#"struct Point { x: i64, y: i64 }
 struct Provider { tag: i64 }
 impl Provider {
-    fn fill<'a, 'b>(self: Provider, values: Vec<&'a Point>, p: &'b Point, n: i64) -> Vec<&'a Point> ! {alloc} {
+    fn fill<'a, 'b: 'a>(self: Provider, values: Vec<&'a Point>, p: &'b Point, n: i64) -> Vec<&'a Point> ! {alloc} {
         if n > 0 { self.fill(values, p, n - 1) } else { Vec.push(values, p) }
     }
 }
@@ -1285,7 +1285,7 @@ fn main() -> i64 ! {alloc} {
         r#"struct Point { x: i64, y: i64 }
 struct Provider { tag: i64 }
 impl Provider {
-    fn fill<'a, 'b>(self: Provider, values: Vec<&'a Point>, p: &'b Point, n: i64) -> Vec<&'a Point> ! {alloc} {
+    fn fill<'a, 'b: 'a>(self: Provider, values: Vec<&'a Point>, p: &'b Point, n: i64) -> Vec<&'a Point> ! {alloc} {
         if n > 0 { self.fill(values, p, n - 1) } else { Vec.push(values, p) }
     }
 }
@@ -1300,5 +1300,19 @@ fn main() -> i64 ! {alloc} {
 }
 "#,
         "cannot establish the callee's outlives constraint 'b: 'a",
+    );
+    // R4: a method's bounds are part of its interface, so the bound its body
+    // needs must be written.
+    rejects(
+        r#"struct Point { x: i64, y: i64 }
+struct Provider { tag: i64 }
+impl Provider {
+    fn fill<'a, 'b>(self: Provider, values: Vec<&'a Point>, p: &'b Point, n: i64) -> Vec<&'a Point> ! {alloc} {
+        if n > 0 { self.fill(values, p, n - 1) } else { Vec.push(values, p) }
+    }
+}
+fn main() -> i64 ! {alloc} { 0 }
+"#,
+        "'fill' needs the outlives bound 'b: 'a', and a method, public or exported function declares its bounds",
     );
 }

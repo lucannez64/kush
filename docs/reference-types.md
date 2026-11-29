@@ -138,6 +138,37 @@ contravariant. This replaces the occurrence-specific label environments.
 **Elision is today's rule:** one input borrow names the result. Section 9, R4,
 covers inferred bounds.
 
+### As built: REF-TYPE-SLOTS
+
+- **`runtime_types::region_slots(ty, outer)`** lists a type's slots in the
+  order above, named from today's tables:
+  - a reference's own lifetime from `outer`;
+  - a record's lifetime arguments from `Enum.lifetimes`;
+  - a structural record's fields from `field_lifetimes`;
+  - a container element's from its `Annotated` label.
+
+  `Task<T>` has its payload's slots. A closure's capture slot comes with
+  FND-CLOSURE-BORROW.
+- **`FnRegions::of`** gives a signature's slots and bounds: universal
+  regions for the borrow checker.
+- **`KUSH_CHECK_SLOTS=1`** checks, at every signature:
+  - each parameter and result type has slots exactly when `has_borrow`
+    says it holds a borrow;
+  - a borrowed record's slots name every lifetime its field leaves
+    (`borrow_leaves`) carry;
+  - every bound relates lifetimes the slots or the declaration name.
+
+  The whole suite passes with it on.
+- **R4** is in force for bounds between named lifetimes: a method, a
+  `pub` function and an exported function must write the outlives bounds
+  their bodies need (`Functions::bound_inferable` holds the private free
+  functions). One test changed: an inherent method that relied on an
+  inferred bound now declares it. No std or example signature needed one.
+- **Not yet enforced:** a bound on an elided result lifetime is still
+  inferred everywhere. Its explicit form, a result drawn from several
+  inputs through recursion, can't be checked before the loan-set checker,
+  so it moves to FND-BORROWCK-LOANS.
+
 ## 4. The check MIR
 
 The borrow checker runs on the MIR, not the tree. The MIR that the backends
