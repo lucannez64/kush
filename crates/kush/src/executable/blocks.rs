@@ -316,6 +316,24 @@ impl Checker<'_, '_> {
                         self.lambda_hint =
                             self.first_use_hint(id, lambda, &statements[index + 1..], tail)?;
                     }
+                    // `let mut v = Vec.new(); v.push(3);`: the binding's first
+                    // use fixes what the value leaves open (FND-INFER-LET).
+                    let annotation = match annotation {
+                        None if matches!(&pattern.kind, ast::PatternKind::Name(path) if path.len() == 1)
+                            && !matches!(value.kind, ast::ExprKind::Lambda(_)) =>
+                        {
+                            self.resolution.binder(pattern.span).and_then(|id| {
+                                self.let_first_use(
+                                    id,
+                                    value,
+                                    &statements[index + 1..],
+                                    tail,
+                                    pattern.span,
+                                )
+                            })
+                        }
+                        other => other,
+                    };
                     let value = self.expr_expected(value, annotation);
                     self.lambda_hint = None;
                     let value = value?;

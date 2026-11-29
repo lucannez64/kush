@@ -67,6 +67,124 @@ impl Shapes for Interner<'_, '_> {
     }
 }
 
+/// The first use of a binding after its `let` (FND-INFER-LET).
+enum Use<'e> {
+    /// The binding (or `&x`, `&mut x`) is argument `index` of a call.
+    Argument {
+        callee: &'e ast::Expr,
+        arguments: &'e [ast::Expr],
+        index: usize,
+    },
+    /// `x.name(arguments)`.
+    Method {
+        name: &'e str,
+        arguments: &'e [ast::Expr],
+    },
+    Other,
+}
+
+/// A bounded search for a binding's first use, in evaluation order.
+struct FirstUse<'r> {
+    resolution: &'r Resolution,
+    id: BindingId,
+    budget: usize,
+}
+
+impl FirstUse<'_> {
+    fn is(&self, expr: &ast::Expr) -> bool {
+        matches!(expr.kind, ast::ExprKind::Name(_))
+            && self.resolution.reference(expr.span) == Some(self.id)
+    }
+    fn is_argument(&self, expr: &ast::Expr) -> bool {
+        match &expr.kind {
+            ast::ExprKind::Unary {
+                op: crate::lexer::Kind::Amp,
+                operand,
+                ..
+            } => self.is(operand),
+            _ => self.is(expr),
+        }
+    }
+    /// `None` when the budget runs out; `Some(None)` when `expr` does not
+    /// use the binding.
+    fn expr<'e>(&mut self, expr: &'e ast::Expr, depth: usize) -> Option<Option<Use<'e>>> {
+        self.budget = self.budget.checked_sub(1)?;
+        if depth > 256 {
+            return None;
+        }
+        if self.is(expr) {
+            return Some(Some(Use::Other));
+        }
+        match &expr.kind {
+            ast::ExprKind::Call { callee, arguments } => {
+                if let ast::ExprKind::Field { value, name } = &callee.kind
+                    && self.is(value)
+                {
+                    return Some(Some(Use::Method {
+                        name: name.as_str(),
+                        arguments,
+                    }));
+                }
+                if let found @ Some(_) = self.expr(callee, depth + 1)? {
+                    return Some(found);
+                }
+                for (index, argument) in arguments.iter().enumerate() {
+                    if self.is_argument(argument) {
+                        return Some(Some(Use::Argument {
+                            callee,
+                            arguments,
+                            index,
+                        }));
+                    }
+                    if let found @ Some(_) = self.expr(argument, depth + 1)? {
+                        return Some(found);
+                    }
+                }
+                Some(None)
+            }
+            // `x = rhs` evaluates `rhs` first.
+            ast::ExprKind::Binary {
+                op: crate::lexer::Kind::Eq,
+                left,
+                right,
+            } => {
+                if let found @ Some(_) = self.expr(right, depth + 1)? {
+                    return Some(found);
+                }
+                self.expr(left, depth + 1)
+            }
+            _ => {
+                let mut children = Vec::new();
+                ast_children(expr, &mut |child| children.push(child));
+                for child in children {
+                    if let found @ Some(_) = self.expr(child, depth + 1)? {
+                        return Some(found);
+                    }
+                }
+                Some(None)
+            }
+        }
+    }
+    fn find<'e>(
+        mut self,
+        statements: &'e [ast::Statement],
+        tail: Option<&'e ast::Expr>,
+    ) -> Option<Use<'e>> {
+        let values = statements
+            .iter()
+            .map(|statement| match statement {
+                ast::Statement::Let { value, .. } | ast::Statement::Expr(value) => value,
+            })
+            .chain(tail);
+        for value in values {
+            if let Some(found) = self.expr(value, 0)? {
+                return Some(found);
+            }
+        }
+        None
+    }
+}
+
 /// Types a shaped variable may be fixed to: the ones `unify` itself binds.
 fn bindable(ty: Type) -> bool {
     ty != Type::Never && !matches!(ty, Type::Ref(_) | Type::RefMut(_)) && !ty.is_view()
@@ -388,6 +506,141 @@ impl Checker<'_, '_> {
             span,
         };
         solver.zonk(&shape, &mut interner).ok()
+    }
+
+    /// FND-INFER-LET (decision I2): the type an unannotated `let x = init`
+    /// takes from the first use of `x`, when `init` alone leaves a type
+    /// variable (`let mut v = Vec.new();`). The first use, in evaluation order
+    /// over the statements and tail after the `let`, must be one of:
+    ///
+    /// - `x.push(e)`, `Vec.push(x, e)` or `Vec.push(&mut x, e)`;
+    /// - a by-value argument `f(.., x, ..)` of a generic function, whose
+    ///   declared parameter is shaped as in a call.
+    ///
+    /// The other arguments are shaped as in the call pre-pass, so only
+    /// literals, locals declared before the `let`, and constructors count.
+    /// Anything else, an unsolved variable, or an exhausted search (10,000
+    /// nodes) leaves `init` to ask for its annotation, as before.
+    pub(super) fn let_first_use(
+        &mut self,
+        id: BindingId,
+        value: &ast::Expr,
+        statements: &[ast::Statement],
+        tail: Option<&ast::Expr>,
+        span: Span,
+    ) -> Option<Type> {
+        let mut solver = Solver::default();
+        let shape = self.value_shape(value, &mut solver)?;
+        if !solver.has_free(&shape) {
+            return None;
+        }
+        let found = FirstUse {
+            resolution: self.resolution,
+            id,
+            budget: 10_000,
+        }
+        .find(statements, tail)?;
+        let push = |checker: &mut Self, solver: &mut Solver, pushed: &ast::Expr| -> Option<()> {
+            let element = solver.fresh();
+            let vector = IType::App(Head::Vec, vec![element.clone()]);
+            let pushed = checker.value_shape(pushed, solver)?;
+            let interner = Interner {
+                types: checker.types,
+                span,
+            };
+            solver.unify(&shape, &vector, &interner).ok()?;
+            solver.unify(&element, &pushed, &interner).ok()
+        };
+        match found {
+            Use::Method {
+                name: "push",
+                arguments: [pushed],
+            } => push(self, &mut solver, pushed)?,
+            Use::Argument {
+                callee,
+                arguments,
+                index,
+            } => {
+                if self.builtin_callee(callee).as_deref() == Some("Vec.push") {
+                    let [_, pushed] = arguments else {
+                        return None;
+                    };
+                    (index == 0).then_some(())?;
+                    push(self, &mut solver, pushed)?;
+                } else {
+                    self.first_use_call(&shape, callee, arguments, index, &mut solver, span)?;
+                }
+            }
+            _ => return None,
+        }
+        if solver.has_free(&shape) {
+            return None;
+        }
+        let mut interner = Interner {
+            types: self.types,
+            span,
+        };
+        let ty = solver.zonk(&shape, &mut interner).ok()?;
+        bindable(ty).then_some(ty)
+    }
+
+    /// Unify the binding's shape with the declared parameter of a generic
+    /// function at `index`, the other arguments with theirs.
+    fn first_use_call(
+        &mut self,
+        shape: &IType,
+        callee: &ast::Expr,
+        arguments: &[ast::Expr],
+        index: usize,
+        solver: &mut Solver,
+        span: Span,
+    ) -> Option<()> {
+        if !matches!(callee.kind, ast::ExprKind::Name(_))
+            || !matches!(arguments[index].kind, ast::ExprKind::Name(_))
+        {
+            return None;
+        }
+        let function = self.resolution.reference(callee.span)?;
+        let declared = self.functions.declared.get(&function)?;
+        if declared.self_ty.is_some() || declared.ast.parameters.len() != arguments.len() {
+            return None;
+        }
+        let ast = declared.ast;
+        let mut vars = BTreeMap::new();
+        for generic in &ast.generics {
+            if is_grade_generic(self.resolution, generic)
+                || is_const_generic(self.resolution, generic)
+                || crate::runtime_types::is_effect_generic(self.resolution, generic)
+            {
+                return None;
+            }
+            vars.insert(self.resolution.binder(generic.span)?, solver.fresh());
+        }
+        let empty = crate::runtime_types::Subst::default();
+        let parameter =
+            self.pattern_shape(split_grade(&ast.parameters[index].ty).0, &vars, &empty)?;
+        for (position, (declared, argument)) in ast.parameters.iter().zip(arguments).enumerate() {
+            if position == index || declared.erased {
+                continue;
+            }
+            let Some(pattern) = self.pattern_shape(split_grade(&declared.ty).0, &vars, &empty)
+            else {
+                continue;
+            };
+            let Some(argument) = self.value_shape(argument, solver) else {
+                continue;
+            };
+            let interner = Interner {
+                types: self.types,
+                span,
+            };
+            solver.unify(&pattern, &argument, &interner).ok()?;
+        }
+        let interner = Interner {
+            types: self.types,
+            span,
+        };
+        solver.unify(&parameter, shape, &interner).ok()
     }
 
     /// `Enum.Variant(payload..)` as `App(Enum, fresh variables)`, with each

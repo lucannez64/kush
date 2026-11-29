@@ -405,8 +405,27 @@ fn main() -> Unit ! {io, alloc} {
 2
 ```
 
-Element types are not inferred from later statements yet (planned:
-FND-INFER-LET); annotate the binding or write `Vec.new::<T>()`:
+An unannotated `let` takes what its value leaves open from the binding's
+first use. That use must be a push (`v = Vec.push(v, x)`,
+`Vec.push(&mut v, x)`, `v = v.push(x)`) or a by-value argument of a generic
+function. Its other arguments count only if they are literals, constructors
+or locals declared before the `let`:
+
+```kush eval
+fn main() -> Unit ! {io, alloc} {
+    let b: u8 = 7;
+    let mut v = Vec.new();      // Vec<u8>, from the push below
+    v = Vec.push(v, b);
+    print_i64(v.len());
+}
+```
+
+```output
+1
+```
+
+When the first use does not fix it, annotate the binding or write
+`Vec.new::<T>()`:
 
 ```kush reject
 fn main() -> i64 ! {alloc} {

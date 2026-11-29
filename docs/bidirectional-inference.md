@@ -212,6 +212,20 @@ turns an owner into a borrow: the head comes from the argument.
    whose parameter is fixed by a later argument is accepted.
 5. **INFER-LET** (decision I2): a `let` without annotation whose initializer
    leaves variables takes them from the binding's first use.
+   *As built:* `Checker::let_first_use` (`executable/shapes.rs`).
+   - **When it runs:** for a single-name `let` whose value shapes with a
+     free variable (`Vec.new()`).
+   - **The search:** a bounded walk (10,000 nodes, depth 256) finds the
+     binding's first use in evaluation order. An assignment's right side
+     comes first.
+   - **Uses that count:** `x.push(e)`, `Vec.push(x, e)`,
+     `Vec.push(&mut x, e)`, or a by-value argument of a generic function.
+     For a generic function, the declared parameter is shaped as in a call,
+     and the other arguments as in the pre-pass.
+   - **The result:** a fully solved type acts as the `let`'s annotation.
+     Anything else leaves the value to ask for its annotation, as before.
+     Locals declared after the `let` are not shaped, so the inferred type
+     never depends on code checked later.
 
 Probes of section 4 were run with the release compiler on 2026-11-29.
 

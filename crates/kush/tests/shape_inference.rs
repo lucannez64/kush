@@ -161,6 +161,45 @@ fn an_unannotated_lambda_takes_the_literal_type() {
     );
 }
 
+/// FND-INFER-LET: an unannotated `let` takes what its value leaves open
+/// from the binding's first use.
+#[test]
+fn a_let_takes_its_element_type_from_the_first_push() {
+    agrees("let mut v = Vec.new(); v = Vec.push(v, 3); Vec.len(&v)", 1);
+    agrees(
+        "let mut v = Vec.new(); Vec.push(&mut v, 4); Vec.get(&v, 0)",
+        4,
+    );
+    agrees("let mut v = Vec.new(); v = v.push(5); Vec.get(&v, 0)", 5);
+}
+
+#[test]
+fn a_let_takes_its_type_from_a_generic_argument() {
+    let source = format!(
+        "{OPT}\nfn keep<T>(v: Vec<T>, x: T) -> Vec<T> ! {{alloc}} {{ Vec.push(v, x) }}\n\
+         fn main() -> i64 ! {{alloc}} {{ let b: u8 = 9; let v = Vec.new(); let w = keep(v, b); \
+         Int.convert(Vec.get(&w, 0)) }}"
+    );
+    let program = check(&source).unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(program.evaluate(&mut Vec::new()).unwrap(), 9);
+}
+
+#[test]
+fn a_let_first_use_takes_earlier_locals() {
+    agrees(
+        "let b: u8 = 7; let mut v = Vec.new(); v = Vec.push(v, b); Int.convert(Vec.get(&v, 0))",
+        7,
+    );
+}
+
+#[test]
+fn a_let_whose_first_use_does_not_fix_it_keeps_the_diagnostic() {
+    rejects(
+        "let v = Vec.new(); let n = Vec.len(&v); 0",
+        "cannot infer the element type",
+    );
+}
+
 #[test]
 fn a_lambda_alone_still_needs_an_annotation_somewhere() {
     rejects(
