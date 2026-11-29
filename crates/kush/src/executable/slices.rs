@@ -601,6 +601,7 @@ impl Checker<'_, '_> {
                 ]],
                 booleans: Vec::new(),
                 text: "0 <= index && index < Slice.len(slice)".to_owned(),
+                names: Vec::new(),
             };
             self.discharge(&proposition, &values, &rest[1], span)?;
         }

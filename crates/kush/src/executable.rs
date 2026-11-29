@@ -4412,10 +4412,24 @@ pub(crate) fn proposition_of(
                 } => {
                     let l = go(left, resolution, params, unsupported)?;
                     let r = go(right, resolution, params, unsupported)?;
+                    // `c * x` times `d * y` is `c * d` times the product term
+                    // (PROOF-LEMMAS); anything else stays outside the fragment.
+                    let single = |linear: &ParamLinear| match linear.coefficients.iter().next() {
+                        Some((ParamTerm::Param(index), coefficient))
+                            if linear.coefficients.len() == 1 && linear.constant == 0 =>
+                        {
+                            Some((*index, *coefficient))
+                        }
+                        _ => None,
+                    };
                     if l.coefficients.is_empty() {
                         r.scale(l.constant)
                     } else if r.coefficients.is_empty() {
                         l.scale(r.constant)
+                    } else if let (Some((i, c)), Some((j, d))) = (single(&l), single(&r)) {
+                        c.checked_mul(d).map(|factor| {
+                            ParamLinear::variable(ParamTerm::Product(i.min(j), i.max(j)), factor)
+                        })
                     } else {
                         None
                     }
@@ -4586,10 +4600,16 @@ pub(crate) fn proposition_of(
         &unsupported,
     )?;
     let _ = indices;
+    let names = f.parameters[..position]
+        .iter()
+        .filter(|p| !p.erased)
+        .map(|p| p.name.clone())
+        .collect();
     Ok(crate::facts::Proposition {
         disjuncts,
         booleans,
         text: text(body),
+        names,
     })
 }
 /// The local whose storage a checked place lives in.

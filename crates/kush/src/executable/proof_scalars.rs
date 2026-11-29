@@ -79,6 +79,9 @@ impl Checker<'_, '_> {
                     ParamTerm::Zero => Linear::constant(1),
                     ParamTerm::Param(i) => Linear::variable(Term::Var(params[*i], 0)),
                     ParamTerm::Len(i) => Linear::variable(Term::Len(params[*i], 0)),
+                    // The solver has no product term: the atom is dropped,
+                    // which only weakens the hypothesis.
+                    ParamTerm::Product(..) => return None,
                 };
                 expression = expression.add_scaled(&part, *coefficient)?;
             }
@@ -129,10 +132,35 @@ impl Checker<'_, '_> {
                     .resolution
                     .reference(evidence.span)
                     .is_some_and(|id| self.proofs.contains_key(&id)) => {}
+            // PROOF-LEMMAS: a total fn whose kernel type is the proposition's
+            // statement proves it for every argument.
+            ast::ExprKind::Name(name)
+                if let Some(global) = self
+                    .resolution
+                    .reference(evidence.span)
+                    .and_then(|id| self.logical.names.get(&id))
+                    .filter(|global| self.logical.kernel.definition_type(global).is_some()) =>
+            {
+                let (statement, wanted) = crate::refinement_kernel::lemma_statement(proposition)
+                    .map_err(|message| Diagnostic::new(evidence.span, message))?;
+                return self
+                    .logical
+                    .kernel
+                    .check_closed(&crate::kernel::Term::global(global.as_str()), &statement)
+                    .map_err(|_| {
+                        Diagnostic::new(
+                            evidence.span,
+                            format!(
+                                "the lemma '{name}' does not prove '{}': it needs the type `{wanted}` (over std.integers)",
+                                proposition.text
+                            ),
+                        )
+                    });
+            }
             _ => {
                 return Err(Diagnostic::new(
                     evidence.span,
-                    "an erased argument must be '_' (prove from context) or the name of an erased proof parameter",
+                    "an erased argument must be '_' (prove from context), the name of an erased proof parameter, or a total fn lemma",
                 ));
             }
         }
@@ -176,6 +204,18 @@ impl Checker<'_, '_> {
                                     )
                                 })?;
                             Linear::variable(Term::Len(slot, self.facts.version(slot)))
+                        }
+                        ParamTerm::Product(..) => {
+                            let wanted = crate::refinement_kernel::lemma_statement(proposition)
+                                .map(|(_, wanted)| format!(": cite a lemma of type `{wanted}` (std.integers.sq_nonneg proves x * x >= 0)"))
+                                .unwrap_or_default();
+                            return Err(Diagnostic::new(
+                                span,
+                                format!(
+                                    "cannot prove '{}' from context: products of variables are outside the linear solver{wanted}",
+                                    proposition.text
+                                ),
+                            ));
                         }
                     };
                         expression = expression.add_scaled(&part, *coefficient).ok_or_else(|| {

@@ -30,6 +30,7 @@ pub const STD: &[(&str, &str)] = &[
     ("std.bytemap", include_str!("../std/bytemap.kush")),
     ("std.bincode", include_str!("../std/bincode.kush")),
     ("std.natural", include_str!("../std/natural.kush")),
+    ("std.integers", include_str!("../std/integers.kush")),
     ("std.sys", include_str!("../std/sys.kush")),
     ("std.fs", include_str!("../std/fs.kush")),
     ("std.env", include_str!("../std/env.kush")),

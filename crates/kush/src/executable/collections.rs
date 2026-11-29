@@ -726,6 +726,7 @@ impl Checker<'_, '_> {
                         "Vec"
                     }
                 ),
+                names: Vec::new(),
             };
             self.discharge(&proposition, &values, &rest[1], span)?;
         }

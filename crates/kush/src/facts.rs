@@ -192,6 +192,10 @@ pub(crate) enum ParamTerm {
     Zero,
     Param(usize),
     Len(usize),
+    /// The product of two parameters, `i <= j` (PROOF-LEMMAS). The linear
+    /// solver cannot use it; an obligation that mentions one is discharged by
+    /// a cited kernel lemma.
+    Product(usize, usize),
 }
 
 /// A linear expression over [`ParamTerm`]s.
@@ -263,6 +267,9 @@ pub(crate) struct Proposition {
     /// `Bool` where the proposition is used.
     pub booleans: Vec<usize>,
     pub text: String,
+    /// The names of the runtime parameters, by index, for a lemma's expected
+    /// type in diagnostics (PROOF-LEMMAS). Empty for builtin obligations.
+    pub names: Vec<String>,
 }
 
 /// A checked Farkas refutation. The non-negative numerators are interpreted

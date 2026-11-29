@@ -193,6 +193,19 @@ facts are proved and where certificates are checked.
 2. **Escape hatch**: when the solver fails, the programmer proves a kernel
    lemma (`total fn sq_nonneg(a: Int) -> Le<0, a * a>`) and cites it at the call
    instead of `_`. This fixes the wall in section 2.
+   *Status* (PROOF-LEMMAS): `std.integers` holds the integers, connectives,
+   products (`mul`, split by sign so that the sign of a product computes) and
+   `sq_nonneg`.
+   - A precondition may mention the product of two parameters.
+   - A call may name a `total fn` instead of `_`. The kernel then checks that
+     its type is the precondition's statement over `std.integers`
+     (`refinement_kernel::lemma_statement`, as reference chapter 9 spells
+     it).
+   - `_` on a product fails with the lemma type to cite.
+   - Still open: `%` needs naturals' division and its bound lemmas in the
+     kernel (PROOF-LEMMAS-REM).
+   - A lemma replaces the solver for its obligation: it does not combine with
+     the facts at the call.
 3. **One checker**: either translate each Farkas/cut/branch certificate into
    a kernel proof term, or write the certificate checker as a `total fn` in the
    kernel, prove it sound once, and let the kernel run it (proof by

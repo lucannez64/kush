@@ -8,7 +8,7 @@
 //! Π (x1 .. xk : Integer). ranges → hypotheses → clauses → goal
 //! ```
 //!
-//! over the integers of `examples/integers.kush`:
+//! over the integers of `std.integers`:
 //!
 //! - one `Integer` per term (a local at a version, a length, a path);
 //! - each term's machine range as two `Le` hypotheses;
@@ -20,23 +20,10 @@
 use crate::facts::{Certificate, Constraint, Dnf, Term as Fact};
 use crate::kernel::{Sort, Term};
 
-/// The connectives, as ordinary logical data next to the integers.
-const CONNECTIVES: &str = "
-total enum True { Yes }
-total enum False {}
-total enum Or<A: Type, B: Type> { Left(A), Right(B) }
-total enum And<A: Type, B: Type> { Both(A, B) }
-";
-
-/// The logical source the statements are checked against: the integers
-/// example without its executable `main`, and the connectives.
-pub(crate) fn prelude() -> String {
-    let integers = include_str!("../../../examples/integers.kush")
-        .lines()
-        .filter(|line| !line.starts_with("fn main("))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("{integers}\n{CONNECTIVES}")
+/// The logical source the statements are checked against: `std.integers`,
+/// which also declares the connectives and products.
+pub(crate) fn prelude() -> &'static str {
+    include_str!("../std/integers.kush")
 }
 
 enum Formula {
@@ -168,6 +155,158 @@ pub(crate) fn statement(certificate: &Certificate) -> Term {
     body
 }
 
+/// A proposition term as a kernel term and as Kush type syntax.
+struct Written {
+    term: Term,
+    text: String,
+}
+
+fn written_integer(value: i128) -> Written {
+    Written {
+        term: integer(value),
+        text: if value >= 0 {
+            format!("Integer.Pos<{value}>")
+        } else {
+            format!("Integer.NegSucc<{}>", -(value + 1))
+        },
+    }
+}
+
+fn written_app(function: &str, left: Written, right: Written) -> Written {
+    Written {
+        text: format!("{function}<{}, {}>", left.text, right.text),
+        term: app2(function, left.term, right.term),
+    }
+}
+
+/// The statement a lemma cited for `proposition` must have (PROOF-LEMMAS):
+///
+/// ```text
+/// Π (x_i : Integer for each parameter it mentions, in order). formula
+/// ```
+///
+/// where each atom is written as it reads: `l <= r` is `Le<l, r>`, `l < r`
+/// is `Lt<l, r>`, `l >= r` is `Le<r, l>`, `l > r` is `Lt<r, l>` and `l == r`
+/// is `Eq<Integer, l, r>`. A side is the sum of its terms in order, `x`, `mul<x, y>`,
+/// or `scale<c, ..>` for a coefficient other than one, then `add<.., c>` for
+/// a constant. Conjunctions are `And` and disjunctions `Or`. Also returns that
+/// type as Kush source, `total fn lemma(x: Integer, ..) -> T`.
+pub(crate) fn lemma_statement(
+    proposition: &crate::facts::Proposition,
+) -> Result<(Term, String), String> {
+    use crate::facts::{ParamLinear, ParamTerm};
+    use crate::lexer::Kind;
+    if !proposition.booleans.is_empty() {
+        return Err("a lemma cannot be cited for a proposition with Bool atoms yet".into());
+    }
+    let mut parameters = std::collections::BTreeSet::new();
+    for (left, _, right) in proposition.disjuncts.iter().flatten() {
+        for term in left.coefficients.keys().chain(right.coefficients.keys()) {
+            match *term {
+                ParamTerm::Zero => {}
+                ParamTerm::Param(i) => {
+                    parameters.insert(i);
+                }
+                ParamTerm::Product(i, j) => {
+                    parameters.insert(i);
+                    parameters.insert(j);
+                }
+                ParamTerm::Len(_) => {
+                    return Err(
+                        "a lemma cannot be cited for a proposition about a length yet".into(),
+                    );
+                }
+            }
+        }
+    }
+    let parameters = parameters.into_iter().collect::<Vec<_>>();
+    let name = |index: usize| {
+        proposition
+            .names
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| format!("x{index}"))
+    };
+    let depth = parameters.len();
+    let variable = |index: usize| Written {
+        term: Term::Var(depth - 1 - parameters.binary_search(&index).expect("bound parameter")),
+        text: name(index),
+    };
+    let side = |linear: &ParamLinear| -> Written {
+        let mut sum: Option<Written> = None;
+        for (&term, &coefficient) in &linear.coefficients {
+            let base = match term {
+                ParamTerm::Param(i) => variable(i),
+                ParamTerm::Product(i, j) => written_app("mul", variable(i), variable(j)),
+                ParamTerm::Zero | ParamTerm::Len(_) => continue,
+            };
+            if coefficient == 0 {
+                continue;
+            }
+            let scaled = if coefficient == 1 {
+                base
+            } else {
+                written_app("scale", written_integer(coefficient), base)
+            };
+            sum = Some(match sum {
+                None => scaled,
+                Some(sum) => written_app("add", sum, scaled),
+            });
+        }
+        match sum {
+            None => written_integer(linear.constant),
+            Some(sum) if linear.constant == 0 => sum,
+            Some(sum) => written_app("add", sum, written_integer(linear.constant)),
+        }
+    };
+    let atom = |left: &ParamLinear, op: &Kind, right: &ParamLinear| -> Result<Written, String> {
+        let (left, right) = (side(left), side(right));
+        Ok(match op {
+            Kind::Le => written_app("Le", left, right),
+            Kind::Lt => written_app("Lt", left, right),
+            Kind::Ge => written_app("Le", right, left),
+            Kind::Gt => written_app("Lt", right, left),
+            Kind::EqEq => Written {
+                text: format!("Eq<Integer, {}, {}>", left.text, right.text),
+                term: Term::eq(Term::global("Integer"), left.term, right.term),
+            },
+            _ => return Err("a lemma cannot be cited for a proposition with '!=' yet".into()),
+        })
+    };
+    let fold = |items: Vec<Written>, connective: &str, unit: &str| -> Written {
+        let mut items = items.into_iter().rev();
+        let Some(last) = items.next() else {
+            return Written {
+                term: Term::global(unit),
+                text: unit.to_owned(),
+            };
+        };
+        items.fold(last, |rest, item| written_app(connective, item, rest))
+    };
+    let mut disjuncts = Vec::new();
+    for conjunction in &proposition.disjuncts {
+        let atoms = conjunction
+            .iter()
+            .map(|(left, op, right)| atom(left, op, right))
+            .collect::<Result<Vec<_>, _>>()?;
+        disjuncts.push(fold(atoms, "And", "True"));
+    }
+    let body = fold(disjuncts, "Or", "False");
+    let mut term = body.term;
+    for _ in &parameters {
+        term = Term::pi(Term::global("Integer"), term);
+    }
+    let binders = parameters
+        .iter()
+        .map(|&index| format!("{}: Integer", name(index)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok((
+        term,
+        format!("total fn lemma({binders}) -> {} ! {{}}", body.text),
+    ))
+}
+
 /// Translate every certificate and check, in one kernel, that each
 /// statement is a type of `Type<0>`. Returns how many were checked, or the
 /// obligation that failed and why.
@@ -177,7 +316,7 @@ pub fn check_statements(certificates: &[Certificate]) -> Result<usize, String> {
         .map(|certificate| (certificate.obligation.clone(), statement(certificate)))
         .collect::<Vec<_>>();
     crate::kernel::on_kernel_stack(move || {
-        let module = crate::check::check(&prelude())
+        let module = crate::check::check(prelude())
             .map_err(|error| format!("the integer prelude does not check: {}", error.message))?;
         for (obligation, statement) in &statements {
             match module.kernel.sort_closed(statement) {

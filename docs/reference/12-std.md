@@ -26,6 +26,7 @@ codes.
 | `std.bincode` | binary codec on the bincode 1.x wire format (little-endian fixed-width integers, u64 length prefixes); `put_*` append to `Bytes`, `take_*` walk a `Decoder` and return `Result<_, Error>` |
 | `std.bytemap`, `std.collections`, `std.sort` | a hash map from byte keys, fixed-capacity sets/maps over arrays, sorting and binary search |
 | `std.math`, `std.natural`, `std.random` | `min`/`max`/`abs`, arbitrary-precision naturals, OS random bytes |
+| `std.integers` | logical integers for the kernel (`Integer`, `add`, `mul`, `scale`, `Le`, `Lt`, `And`, `Or`), and lemmas cited for erased preconditions (`sq_nonneg`, [chapter 9](09-proofs.md#lemmas)) |
 | `std.sha1`, `std.sha256`, `std.hmac`, `std.base64`, `std.crc32`, `std.ct` | hashing, MACs, encodings, checksums, constant-time comparison |
 | `std.simd`, `std.x86`, `std.cpu` | vector types and operations, x86 SHA intrinsics, CPU feature tokens |
 | `std.test` | `is_true`, `is_false`, `equal_i64`, `fail` |

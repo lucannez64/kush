@@ -3,17 +3,20 @@
 Kush has two proof systems that do not yet talk to each other
 ([proof-systems.md](../proof-systems.md)). **Arithmetic facts** are proved
 automatically about the running program; the **logical kernel** checks
-explicit proofs about mathematical values. Planned (decided, P-A): the kernel
-goes behind the arithmetic facts, so a kernel lemma can discharge what the
-solver cannot (PROOF-*), and the kernel checks the solver's certificates
+explicit proofs about mathematical values. The kernel goes behind the
+arithmetic facts (decided, P-A). A precondition the solver cannot prove may
+be discharged by a kernel lemma ([below](#lemmas)). Planned: `%` in lemmas
+(PROOF-LEMMAS-REM), and the kernel checking the solver's certificates
 (FND-PROOF-TRUST).
 
 ## Arithmetic facts
 
 A proposition `{ ... }` is a combination (`&&`, `||`, `!`, `!=`) of linear
 integer comparisons over locals, parameters, constants, `Bytes.len(x)` /
-`Slice.len(x)` / `Vec.len(x)`, record field paths and enum tests. Products of
-two variables, `/`, `%` and floats are outside the fragment.
+`Slice.len(x)` / `Vec.len(x)`, record field paths and enum tests. An erased
+precondition may also mention the product of two parameters (`x * y`), which
+the solver treats as unknown: only a [lemma](#lemmas) proves it. `/`, `%` and
+floats are outside the fragment.
 
 ### Erased preconditions
 
@@ -53,9 +56,57 @@ fn main() -> i64 ! {} { square(3, _) }
 // error: cannot prove 'x >= 0'
 ```
 
-When the prover fails, the fix today is a run-time check that establishes
-the fact (`if s >= 0 { ... }`); a hand-written proof cannot be supplied
-(planned: PROOF-LEMMAS).
+When the prover fails, either a run-time check establishes the fact
+(`if s >= 0 { ... }`), or the precondition itself is stated so that a lemma
+proves it.
+
+### Lemmas
+
+Instead of `_`, a call may cite a `total fn` lemma whose type is the
+precondition's statement over the integers of `std.integers`:
+
+```text
+total fn lemma(x: Integer, ..) -> Le<Integer.Pos<0>, mul<x, x>> ! {}
+```
+
+- **Binders:** one `Integer` per parameter the precondition mentions, in
+  parameter order.
+- **Atoms**, as written: `l <= r` is `Le<l, r>`, `l < r` is `Lt<l, r>`,
+  `l >= r` is `Le<r, l>`, `l > r` is `Lt<r, l>`, and `l == r` is
+  `Eq<Integer, l, r>`.
+- **Sides:** `x`, `mul<x, y>`, `scale<c, ..>` for a coefficient, and
+  `add<.., c>` for a constant.
+- **Connectives:** `&&` is `And<..>` and `||` is `Or<..>`.
+
+The kernel checks that the lemma has exactly that type. The lemma holds for
+every integer, so it holds for the arguments. When `_` fails on a product,
+the error names the type to cite. `std.integers` provides `sq_nonneg`, which
+proves `x * x >= 0`:
+
+```kush eval
+use std.integers.sq_nonneg;
+
+fn root(x: i64, erased p: { x * x >= 0 }) -> i64 ! {} { x }
+
+fn main() -> Unit ! {io} {
+    print_i64(root(-3, sq_nonneg));
+}
+```
+
+```output
+-3
+```
+
+```kush reject
+fn root(x: i64, erased p: { x * x >= 0 }) -> i64 ! {} { x }
+fn main() -> i64 ! {} { root(3, _) }
+// error: cite a lemma of type `total fn lemma(x: Integer) -> Le<Integer.Pos<0>, mul<x, x>> ! {}`
+```
+
+A lemma proves the callee's precondition by itself: it does not combine with
+the facts at the call. Bool atoms, `!=`, lengths and `%` cannot be cited for
+yet. A product in a function's own precondition is not a fact its body can
+use.
 
 ### Checks the prover removes
 
@@ -170,8 +221,9 @@ fn main() -> Unit ! {io} {
 5
 ```
 
-The kernel cannot state facts about machine arithmetic, and a kernel proof
-cannot discharge an arithmetic precondition:
+The kernel cannot state facts about machine arithmetic. Apart from a
+[lemma](#lemmas) named at the call, a kernel proof cannot discharge an
+arithmetic precondition:
 
 ```kush reject
 total fn t() -> Eq<i64, 0, 0> ! {} { refl::<i64>(0) }

@@ -1,0 +1,179 @@
+module std.integers;
+
+// The integers of the logical kernel (docs/proof-systems.md, option P-A), as
+// a library: refinement obligations translate to statements over them
+// (PROOF-REFINE-KERNEL), and a call may cite a lemma stated over them instead
+// of `_` (PROOF-LEMMAS). examples/integers.kush is the standalone copy of the
+// first part that the kernel exchange corpus checks; keep the two in step.
+//
+// `Pos(n)` is n and `NegSucc(n)` is -(n + 1): every integer has exactly one
+// spelling.
+
+
+pub total enum Integer {
+    Pos(Nat): Integer,
+    NegSucc(Nat): Integer,
+}
+
+pub type ConstInteger<n: Nat> = Integer;
+pub type IntegerToInteger<a: Integer> = Integer;
+
+// --- Successor and predecessor -------------------------------------------
+
+pub total fn succ_pos(n: Nat) -> Integer ! {} { Pos(Nat.succ(n)) }
+pub total fn succ_neg_zero() -> Integer ! {} { Pos(0) }
+pub total fn succ_neg_step(k: Nat, ih: Integer) -> Integer ! {} { NegSucc(k) }
+pub total fn succ_neg(n: Nat) -> Integer ! {} {
+    Nat.induct(ConstInteger, succ_neg_zero(), succ_neg_step, n)
+}
+
+/// a + 1.
+pub total fn succ(a: Integer) -> Integer ! {} {
+    Data.elim::<Integer>(IntegerToInteger, succ_pos, succ_neg, a)
+}
+
+pub total fn pred_pos_zero() -> Integer ! {} { NegSucc(0) }
+pub total fn pred_pos_step(k: Nat, ih: Integer) -> Integer ! {} { Pos(k) }
+pub total fn pred_pos(n: Nat) -> Integer ! {} {
+    Nat.induct(ConstInteger, pred_pos_zero(), pred_pos_step, n)
+}
+pub total fn pred_neg(n: Nat) -> Integer ! {} { NegSucc(Nat.succ(n)) }
+
+/// a - 1.
+pub total fn pred(a: Integer) -> Integer ! {} {
+    Data.elim::<Integer>(IntegerToInteger, pred_pos, pred_neg, a)
+}
+
+// --- Addition, negation, subtraction --------------------------------------
+
+pub total fn up_step(k: Nat, acc: Integer) -> Integer ! {} { succ(acc) }
+pub total fn down_step(k: Nat, acc: Integer) -> Integer ! {} { pred(acc) }
+
+/// a + n, one unit at a time.
+pub total fn add_nat(a: Integer, n: Nat) -> Integer ! {} {
+    Nat.induct(ConstInteger, a, up_step, n)
+}
+
+/// a - n, one unit at a time.
+pub total fn sub_nat(a: Integer, n: Nat) -> Integer ! {} {
+    Nat.induct(ConstInteger, a, down_step, n)
+}
+
+pub type AddMotive<a: Integer, b: Integer> = Integer;
+
+pub total fn add_pos<a: Integer>(n: Nat) -> Integer ! {} { add_nat(a, n) }
+pub total fn add_neg<a: Integer>(n: Nat) -> Integer ! {} { pred(sub_nat(a, n)) }
+
+/// a + b.
+pub total fn add(a: Integer, b: Integer) -> Integer ! {} {
+    Data.elim::<Integer>(AddMotive::<a>, add_pos::<a>, add_neg::<a>, b)
+}
+
+pub total fn neg_nat_zero() -> Integer ! {} { Pos(0) }
+pub total fn neg_nat_step(k: Nat, ih: Integer) -> Integer ! {} { NegSucc(k) }
+
+/// -n for a natural n.
+pub total fn neg_nat(n: Nat) -> Integer ! {} {
+    Nat.induct(ConstInteger, neg_nat_zero(), neg_nat_step, n)
+}
+pub total fn neg_neg_succ(n: Nat) -> Integer ! {} { Pos(Nat.succ(n)) }
+
+/// -a.
+pub total fn neg(a: Integer) -> Integer ! {} {
+    Data.elim::<Integer>(IntegerToInteger, neg_nat, neg_neg_succ, a)
+}
+
+/// a - b.
+pub total fn sub(a: Integer, b: Integer) -> Integer ! {} { add(a, neg(b)) }
+
+// --- Scalar multiplication --------------------------------------------------
+
+pub total fn scale_step<a: Integer>(k: Nat, acc: Integer) -> Integer ! {} { add(acc, a) }
+
+/// k * a for a natural k (k additions of a).
+pub total fn scale_nat(k: Nat, a: Integer) -> Integer ! {} {
+    Nat.induct(ConstInteger, Pos(0), scale_step::<a>, k)
+}
+
+pub type ScaleMotive<a: Integer, c: Integer> = Integer;
+pub total fn scale_pos<a: Integer>(k: Nat) -> Integer ! {} { scale_nat(k, a) }
+pub total fn scale_neg<a: Integer>(k: Nat) -> Integer ! {} { neg(scale_nat(Nat.succ(k), a)) }
+
+/// c * a for an integer constant c, as the facts' linear terms use it.
+pub total fn scale(c: Integer, a: Integer) -> Integer ! {} {
+    Data.elim::<Integer>(ScaleMotive::<a>, scale_pos::<a>, scale_neg::<a>, c)
+}
+
+// --- Order ------------------------------------------------------------------
+
+/// `NonNeg<a>`: a is 0 or more. The evidence names the natural it is.
+pub total enum NonNeg<a: Integer> {
+    IsNat<n: Nat>: NonNeg<Pos<n>>,
+}
+
+/// Evidence that the natural n, as an integer, is not negative.
+pub total fn is_nat<n: Nat>() -> NonNeg<Pos<n>> ! {} {
+    NonNeg.IsNat::<Pos<n>, n>
+}
+
+/// a <= b: the difference b - a is not negative.
+pub type Le<a: Integer, b: Integer> = NonNeg<sub<b, a>>;
+
+/// a < b: a + 1 <= b.
+pub type Lt<a: Integer, b: Integer> = Le<succ<a>, b>;
+
+// --- Connectives for propositions -----------------------------------------
+
+pub total enum True { Yes }
+pub total enum False {}
+pub total enum Or<A: Type, B: Type> { Left(A), Right(B) }
+pub total enum And<A: Type, B: Type> { Both(A, B) }
+
+// --- Products ---------------------------------------------------------------
+
+pub type ConstNat<n: Nat> = Nat;
+
+pub total fn nat_add_step(k: Nat, acc: Nat) -> Nat ! {} { Nat.succ(acc) }
+
+/// n + m on naturals.
+pub total fn nat_add(n: Nat, m: Nat) -> Nat ! {} {
+    Nat.induct(ConstNat, n, nat_add_step, m)
+}
+
+pub total fn nat_mul_step<n: Nat>(k: Nat, acc: Nat) -> Nat ! {} { nat_add(acc, n) }
+
+/// n * m on naturals.
+pub total fn nat_mul(n: Nat, m: Nat) -> Nat ! {} {
+    Nat.induct(ConstNat, 0, nat_mul_step::<n>, m)
+}
+
+pub total fn mul_pos_pos<m: Nat>(n: Nat) -> Integer ! {} { Pos(nat_mul(m, n)) }
+pub total fn mul_pos_neg<m: Nat>(n: Nat) -> Integer ! {} { neg_nat(nat_mul(m, Nat.succ(n))) }
+pub total fn mul_neg_pos<m: Nat>(n: Nat) -> Integer ! {} { neg_nat(nat_mul(Nat.succ(m), n)) }
+pub total fn mul_neg_neg<m: Nat>(n: Nat) -> Integer ! {} {
+    Pos(nat_mul(Nat.succ(m), Nat.succ(n)))
+}
+pub total fn mul_pos<b: Integer>(m: Nat) -> Integer ! {} {
+    Data.elim::<Integer>(IntegerToInteger, mul_pos_pos::<m>, mul_pos_neg::<m>, b)
+}
+pub total fn mul_neg<b: Integer>(m: Nat) -> Integer ! {} {
+    Data.elim::<Integer>(IntegerToInteger, mul_neg_pos::<m>, mul_neg_neg::<m>, b)
+}
+
+/// a * b, split by sign so that the sign of a product computes.
+pub total fn mul(a: Integer, b: Integer) -> Integer ! {} {
+    Data.elim::<Integer>(IntegerToInteger, mul_pos::<b>, mul_neg::<b>, a)
+}
+
+// --- Lemmas -----------------------------------------------------------------
+
+pub type SquareNonNeg<a: Integer> = Le<Pos<0>, mul<a, a>>;
+pub total fn sq_nonneg_pos(n: Nat) -> SquareNonNeg<Pos<n>> ! {} { is_nat::<nat_mul<n, n>>() }
+pub total fn sq_nonneg_neg(n: Nat) -> SquareNonNeg<NegSucc<n>> ! {} {
+    is_nat::<nat_mul<Nat.succ<n>, Nat.succ<n>>>()
+}
+
+/// 0 <= a * a: cite it for an obligation `{ x * x >= 0 }`.
+pub total fn sq_nonneg(a: Integer) -> Le<Pos<0>, mul<a, a>> ! {} {
+    Data.elim::<Integer>(SquareNonNeg, sq_nonneg_pos, sq_nonneg_neg, a)
+}

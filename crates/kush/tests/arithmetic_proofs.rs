@@ -117,13 +117,14 @@ fn false_or_nonlinear_obligations_stay_rejected() {
         "#,
         "cannot prove",
     );
-    // Nonlinear arithmetic is not reinterpreted as a linear fact.
+    // Nonlinear arithmetic is not reinterpreted as a linear fact: a product
+    // needs a cited lemma (PROOF-LEMMAS).
     rejects(
         r#"
         fn bad(x: i64, y: i64, erased p: { x * y <= 4 }) -> i64 ! {} { x + y }
         fn main() -> i64 ! {} { bad(1, 2, _) }
         "#,
-        "linear integer comparisons",
+        "products of variables are outside the linear solver",
     );
     // A fact about a mutable local at an older version does not prove the new
     // value's proposition.

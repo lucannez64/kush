@@ -214,6 +214,8 @@ mod proof_fuzz_native;
 mod proof_fuzz_records;
 #[path = "proof_fuzz_shrink.rs"]
 mod proof_fuzz_shrink;
+#[path = "proof_lemmas.rs"]
+mod proof_lemmas;
 #[path = "proof_obligations.rs"]
 mod proof_obligations;
 #[path = "record_layout.rs"]
