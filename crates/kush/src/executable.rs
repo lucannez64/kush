@@ -1847,7 +1847,11 @@ pub fn check_program(program: &crate::program::Program) -> Result<Executable> {
 }
 fn check_loaded_program(program: &crate::program::Program) -> Result<Executable> {
     let mut executable = check_loaded_unlowered(program)?;
+    let shadow = crate::mir::shadow_requested().then(|| executable.clone());
     crate::suspend::lower(&mut executable)?;
+    if let Some(unlowered) = shadow {
+        crate::mir::loan_shadow(&unlowered, 0)?;
+    }
     Ok(executable)
 }
 

@@ -542,7 +542,9 @@ impl Builder<'_> {
         };
         let path = match rvalue {
             Rvalue::Ref(place) => self.path_of_place(*place),
-            Rvalue::View { source, .. } => {
+            Rvalue::View {
+                source, start, end, ..
+            } => {
                 let mut path = match *source {
                     ViewSource::Array(local) => super::BorrowPath {
                         local,
@@ -551,7 +553,20 @@ impl Builder<'_> {
                     ViewSource::Value(operand) => self.path_of_operand(operand)?,
                     ViewSource::DynArray(place) => self.path_of_place(place),
                 };
-                path.steps.push(PathStep::Subrange);
+                path.steps.push(PathStep::Subrange {
+                    start: *start,
+                    end: *end,
+                });
+                path
+            }
+            // The view of a pattern's `..rest` elements, and the address of
+            // an element counted from the end (`[p, .., q]`).
+            Rvalue::Array(ArrayOp::RestView { .. } | ArrayOp::SuffixAddress { .. }, operands) => {
+                let mut path = self.path_of_operand(*operands.first()?)?;
+                path.steps.push(PathStep::Subrange {
+                    start: None,
+                    end: None,
+                });
                 path
             }
             Rvalue::ElementAddress(base, at) => {
@@ -2632,7 +2647,29 @@ impl Builder<'_> {
             self.test(subject, 0, &arm.pattern, next, arm.body.span);
             match borrowed {
                 Some((reference, _)) => {
+                    // The references one pattern binds are to distinct
+                    // positions: their loans are siblings (FND-BORROWCK-LOANS).
+                    let before = self.check.as_ref().map(|state| {
+                        state
+                            .info
+                            .loans
+                            .keys()
+                            .copied()
+                            .collect::<std::collections::BTreeSet<_>>()
+                    });
                     self.bind_borrowed(subject, reference, &arm.pattern, arm.body.span);
+                    if let (Some(before), Some(state)) = (before, &mut self.check) {
+                        let group = state
+                            .info
+                            .loans
+                            .keys()
+                            .filter(|position| !before.contains(position))
+                            .copied()
+                            .collect::<std::collections::BTreeSet<_>>();
+                        if group.len() > 1 {
+                            state.info.siblings.push(group);
+                        }
+                    }
                 }
                 None => self.bind(subject, 0, &arm.pattern, arm.body.span),
             }

@@ -291,6 +291,59 @@ conflict with are reborrows of `r`.
 - Each bound `'a: 'b` that the callee's signature needs must follow from the
   caller's bounds, or from the loans the caller passed.
 
+### As built: BORROWCK-LOANS
+
+`mir::borrowck` runs on the check MIR. With `KUSH_BORROWCK=shadow`, it
+checks every program the rest of the pipeline accepted, generated code
+included; any rejection is a disagreement and fails the compile.
+`mir::loan_check` runs it on one program, for tests. Compared with the
+model above:
+
+- **Origins are per local**, the union of its slots' loans. Per-slot
+  origins come with the switch.
+- **References.** A reference reaches its referent's loans. A value read
+  through a reference carries what the referent holds, not the
+  reference's own borrow.
+- **Calls.**
+  - A builtin's borrowed result carries the loans its arguments' containers
+    hold, never an argument's own borrow of the container.
+  - A function's result carries an argument's loans when the lifetimes of
+    the two meet in its signature. The argument's own borrow flows only
+    through a named parameter lifetime that reaches the named result.
+- **Writes through a reference** are not followed, except
+  `Box.set(&mut b, v)`, which replaces the box's loans with the payload's.
+- **Two-phase borrows:** an exclusive loan held by a builder temporary
+  (an argument's autoref) acts shared until a call uses it. One bound to a
+  source local is active at once.
+- **Conflicts and lifetimes:**
+  - A loan through a reference conflicts with uses of the reference, not
+    with ending or overwriting it.
+  - Split halves `[..m]` and `[m..]` with the same `m` are disjoint.
+  - The references one pattern binds (`[x, ..rest]`, `[p, .., q]`) are
+    siblings, which never conflict with each other: the check MIR records
+    them as a group (`CheckInfo::siblings`). A pattern's rest view and its
+    elements counted from the end are loans too.
+  - A whole-local assignment ends the value it replaces.
+  - Storage ends against what is live just before it.
+
+The suite, every example and every example project pass in shadow mode
+with no disagreement.
+
+The contract's rejecting traces are unit tests on hand-built check MIR
+(`mir::borrowck::tests`): two shared borrows then an owner write, a live
+exclusive child under its parent, split halves and their root, a local
+loan in the result, storage ending under a loan, BORROW-EXCL-VIEW-READ,
+and a loan across a suspension point. The tree checker rejects those
+programs before any MIR exists. The accepting traces run on both checkers
+(`tests/borrowck_loans.rs`).
+
+**Left for BORROWCK-SWITCH:**
+- per-slot origins and writes through references;
+- `Index` disjointness from facts;
+- the R3 relaxations;
+- R4 for elided results;
+- making the new checker decide.
+
 ## 6. What falls out
 
 1. **Parent and child.** The ancestry walk is not needed. A child holds its

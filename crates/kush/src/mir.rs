@@ -10,6 +10,7 @@
 //! [`text`] gives the stable text form printed by `kush mir FILE`; its
 //! parser reads the same form back, and the tests check that the two agree.
 
+pub(crate) mod borrowck;
 pub(crate) mod bounds;
 mod build;
 mod copy_prop;
@@ -913,6 +914,9 @@ pub(crate) struct CheckInfo {
     /// For each suspendable body, the locals bound inside it: a loan on one
     /// of them must not be live across its suspension points.
     pub suspendables: Vec<Vec<LocalId>>,
+    /// Loans that one pattern binding creates, to distinct positions of one
+    /// value (`[x, ..rest]`): they never conflict with each other.
+    pub siblings: Vec<std::collections::BTreeSet<(BlockId, usize)>>,
 }
 
 /// A loan: its kind and the storage it borrows.
@@ -945,8 +949,13 @@ pub(crate) enum PathStep {
     Index(Operand),
     /// One element at a constant index.
     ConstIndex(i64),
-    /// A range of elements (a view); it overlaps every element.
-    Subrange,
+    /// A range of elements (a view), `start..end` (`None`: the whole side).
+    /// It overlaps every element, except a range that ends exactly where
+    /// another starts, as the two halves of `Slice.split_at_mut` do.
+    Subrange {
+        start: Option<Operand>,
+        end: Option<Operand>,
+    },
 }
 
 /// One suspension point and the suspendable body it belongs to.
@@ -959,6 +968,16 @@ pub(crate) struct Suspension {
 /// The check MIR of every function of a program checked without
 /// suspension lowering ([`crate::executable::check_program_unlowered`]), as
 /// text: each body, then its loans, storage ends and suspension points.
+/// The loan-set borrow checker on every function of a program checked
+/// without suspension lowering (FND-BORROWCK-LOANS): the number checked, or
+/// the first rejection.
+pub fn loan_check(program: &Executable) -> Result<usize, String> {
+    for index in 0..program.functions.len() {
+        borrowck::check(program, index)?;
+    }
+    Ok(program.functions.len())
+}
+
 pub fn check_dump(program: &Executable) -> String {
     let mut out = String::new();
     for index in 0..program.functions.len() {
@@ -993,6 +1012,26 @@ pub(crate) fn check_all_from(program: &Executable, from: usize) -> Result<usize,
 /// With `KUSH_CHECK_MIR=1`, build the check MIR of the functions from
 /// `from` on, as a compile error when one does not build. Called where the
 /// checker finishes a program and where staging checks generated code.
+/// FND-BORROWCK-LOANS: `KUSH_BORROWCK=shadow` runs the loan-set checker on
+/// programs the rest of the pipeline accepted.
+pub(crate) fn shadow_requested() -> bool {
+    std::env::var_os("KUSH_BORROWCK").is_some_and(|value| value == "shadow")
+}
+
+/// The loan-set checker on the functions from `from` on of an accepted,
+/// unlowered program: a rejection is a disagreement with the tree checker.
+pub(crate) fn loan_shadow(program: &Executable, from: usize) -> Result<(), crate::Diagnostic> {
+    for index in from..program.functions.len() {
+        borrowck::check(program, index).map_err(|reason| {
+            crate::Diagnostic::new(
+                crate::Span::default(),
+                format!("internal error: the loan-set borrow checker disagrees: {reason}"),
+            )
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) fn check_requested(program: &Executable, from: usize) -> Result<(), crate::Diagnostic> {
     if !std::env::var_os("KUSH_CHECK_MIR").is_some_and(|value| value == "1") {
         return Ok(());

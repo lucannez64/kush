@@ -105,7 +105,11 @@ pub(crate) fn print_check(info: &super::CheckInfo) -> String {
                 PathStep::Field { offset, words } => format!(".[{offset}..{}]", offset + words),
                 PathStep::Index(operand) => format!("[{}]", operand_text(*operand)),
                 PathStep::ConstIndex(value) => format!("[{value}]"),
-                PathStep::Subrange => "[..]".to_owned(),
+                PathStep::Subrange { start, end } => format!(
+                    "[{}..{}]",
+                    start.map(operand_text).unwrap_or_default(),
+                    end.map(operand_text).unwrap_or_default()
+                ),
             });
         }
         let kind = match loan.borrow {

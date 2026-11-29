@@ -18,6 +18,8 @@ mod arithmetic_proofs;
 mod async_tasks;
 #[path = "bindgen.rs"]
 mod bindgen;
+#[path = "borrowck_loans.rs"]
+mod borrowck_loans;
 #[path = "borrowed_methods.rs"]
 mod borrowed_methods;
 #[path = "borrowed_record_mutation.rs"]

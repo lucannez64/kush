@@ -792,7 +792,7 @@ fn the_check_mir_records_loans_and_storage_ends() {
     let has = |needle: &str| lines.iter().any(|line| line.contains(needle));
     // A view of a view borrows through it; a field reference borrows the
     // field's words, exclusively.
-    assert!(has("loan bb0[0]: shared _0.*[..]"), "{text}");
+    assert!(has("loan bb0[0]: shared _0.*[const 1: i64..]"), "{text}");
     assert!(has(": exclusive _0.[1..2]"), "{text}");
     // `let w = &v` borrows the whole vector; `break` ends `w`'s storage, and
     // the function's end ends every local's.
