@@ -16,9 +16,11 @@ integer comparisons over locals, parameters, constants, `Bytes.len(x)` /
 
 - **Remainders:** `x % k` for a constant `k > 0` is a value the solver knows
   only by its range. `%` is truncated, so the range is `-(k-1) ..= k-1`.
-- **Products:** an erased precondition may mention the product of two
-  parameters (`x * y`), which the solver treats as unknown: only a
-  [lemma](#lemmas) proves it.
+- **Products:** `x * y` of two values is a term the solver tracks, and an
+  erased precondition may mention one. The solver knows its range when both
+  factors have a bounded type (`u8 * u8` is `0 ..= 65025`); anything more
+  about its sign or size comes from a [lemma](#lemmas). A product with a
+  constant is ordinary scaling.
 - **Outside the fragment:** `/` and floats.
 
 ```kush eval
@@ -118,14 +120,45 @@ fn main() -> Unit ! {io} {
 
 ```kush reject
 fn root(x: i64, erased p: { x * x >= 0 }) -> i64 ! {} { x }
-fn main() -> i64 ! {} { root(3, _) }
+fn caller(a: i64) -> i64 ! {} { root(a, _) }
+fn main() -> i64 ! {} { caller(3) }
 // error: cite a lemma of type `total fn lemma(x: Integer) -> Le<Integer.Pos<0>, mul<x, x>> ! {}`
 ```
 
-A lemma proves the callee's precondition by itself: it does not combine with
-the facts at the call. A remainder is `rem<x, Integer.Pos<k>>`. Bool atoms,
-`!=` and lengths cannot be cited for yet. A product in a function's own precondition is not a fact its body can
-use.
+More forms in a cited lemma's type:
+
+- A remainder is `rem<x, Integer.Pos<k>>`, and `l != r` is `Ne<l, r>`.
+- A Bool parameter used as an atom is a `Bool` binder, with `b` written
+  `Eq<Bool, b, true>`.
+- The length of a buffer parameter `xs` is an `Integer` binder `len_xs`.
+
+**Lemmas combine with the facts.** A product of two values is a term the
+solver tracks, so `let s = a * a` records `s == a * a`. When a cited lemma's
+type is not the precondition's statement, the compiler instantiates it on
+the products and remainders at the call. The type must be
+`Π (x..: Integer). premise → .. → conclusion` over `std.integers`' `Le`,
+`Lt`, `Ne`, `Eq`, `And` and `Or`. For each instance whose premises the
+solver proves there, the conclusion becomes a fact, and then the solver
+proves the precondition:
+
+```kush eval
+use std.integers.sq_nonneg;
+
+fn nonneg(x: i64, erased p: { x >= 0 }) -> i64 ! {} { x }
+
+fn square(a: i64) -> i64 ! {} {
+    let s = a * a;
+    nonneg(2 * s + 1, sq_nonneg)   // a * a >= 0 is a fact here
+}
+
+fn main() -> Unit ! {io} {
+    print_i64(square(7));
+}
+```
+
+```output
+99
+```
 
 ### Checks the prover removes
 

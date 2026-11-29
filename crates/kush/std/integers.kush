@@ -129,6 +129,9 @@ pub total enum False {}
 pub total enum Or<A: Type, B: Type> { Left(A), Right(B) }
 pub total enum And<A: Type, B: Type> { Both(A, B) }
 
+/// a != b: one is below the other.
+pub type Ne<a: Integer, b: Integer> = Or<Lt<a, b>, Lt<b, a>>;
+
 // --- Products ---------------------------------------------------------------
 
 pub type ConstNat<n: Nat> = Nat;

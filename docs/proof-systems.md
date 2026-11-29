@@ -212,8 +212,19 @@ facts are proved and where certificates are checked.
        its range is a hypothesis of the statement, like an `i64`'s.
      - Proving that range in the kernel, rather than assuming it, belongs
        with FND-PROOF-TRUST.
-   - A lemma replaces the solver for its obligation: it does not combine with
-     the facts at the call.
+   - *Combining with facts* (PROOF-LEMMAS-FACTS, `crate::lemmas`):
+     - A product is a solver term, `Mul(a, b)`, with the product of its
+       factors' ranges when both are bounded.
+     - A cited lemma whose type is not the obligation's statement is read
+       back from its kernel type into premises and a conclusion, over the
+       `std.integers` globals found by module.
+     - It is instantiated on the products and remainders at the call, with
+       other parameters ranging over plain terms, up to 64 instances.
+     - For each instance whose premises the solver proves, the conclusion
+       becomes a fact, and then the solver proves the obligation. Its
+       certificate carries the conclusions as hypotheses.
+     - Direct citation also covers Bool atoms (`Eq<Bool, b, true>`), `!=`
+       (`Ne`) and lengths (`len_xs`).
 3. **One checker**: either translate each Farkas/cut/branch certificate into
    a kernel proof term, or write the certificate checker as a `total fn` in the
    kernel, prove it sound once, and let the kernel run it (proof by

@@ -78,6 +78,10 @@ impl Statement<'_> {
             let (base, k) = crate::facts::rem_of(id);
             return app2("rem", self.variable(base, depth), integer(k));
         }
+        if let Fact::Mul(id) = term {
+            let (a, b) = crate::facts::mul_of(id);
+            return app2("mul", self.variable(a, depth), self.variable(b, depth));
+        }
         let index = self.terms.binary_search(&term).expect("bound term");
         Term::Var(depth - 1 - index)
     }
@@ -135,7 +139,7 @@ pub(crate) fn statement(certificate: &Certificate) -> Term {
     let terms = certificate
         .terms()
         .into_iter()
-        .filter(|term| !matches!(term, Fact::Rem(_)))
+        .filter(|term| !matches!(term, Fact::Rem(_) | Fact::Mul(_)))
         .collect::<Vec<_>>();
     let mut antecedents = Vec::new();
     for &(term, low, high) in &certificate.ranges {
@@ -167,94 +171,150 @@ pub(crate) fn statement(certificate: &Certificate) -> Term {
     body
 }
 
+/// The kernel globals of `std.integers` in one kernel, by their source name
+/// (`Pos` and `NegSucc` are the constructors). The standalone prelude uses
+/// the plain names; a program's kernel may qualify one when a declaration of
+/// its own shares the name, so the checker looks them up by module.
+#[derive(Debug, Clone)]
+pub(crate) struct Globals(std::collections::BTreeMap<&'static str, String>);
+
+impl Globals {
+    /// Every name the statements and lemma readers use.
+    pub(crate) const NAMES: [&'static str; 18] = [
+        "Integer", "Pos", "NegSucc", "Le", "Lt", "Ne", "add", "sub", "neg", "succ", "pred",
+        "scale", "mul", "rem", "And", "Or", "True", "False",
+    ];
+    /// The globals `lookup` finds, or `None` when one is missing.
+    pub(crate) fn find(lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .map(|name| Some((*name, lookup(name)?)))
+            .collect::<Option<_>>()
+            .map(Globals)
+    }
+    /// The names in the standalone prelude kernel.
+    pub(crate) fn plain() -> Self {
+        Self::find(|name| {
+            Some(match name {
+                "Pos" => "Integer::Pos".to_owned(),
+                "NegSucc" => "Integer::NegSucc".to_owned(),
+                other => other.to_owned(),
+            })
+        })
+        .expect("every name")
+    }
+    pub(crate) fn get(&self, name: &str) -> &str {
+        &self.0[name]
+    }
+    pub(crate) fn global(&self, name: &str) -> Term {
+        Term::global(self.get(name))
+    }
+}
+
 /// A proposition term as a kernel term and as Kush type syntax.
 struct Written {
     term: Term,
     text: String,
 }
 
-fn written_integer(value: i128) -> Written {
+fn written_integer(globals: &Globals, value: i128) -> Written {
+    let (constructor, payload) = if value >= 0 {
+        ("Pos", value as u128)
+    } else {
+        ("NegSucc", (-(value + 1)) as u128)
+    };
     Written {
-        term: integer(value),
-        text: if value >= 0 {
-            format!("Integer.Pos<{value}>")
-        } else {
-            format!("Integer.NegSucc<{}>", -(value + 1))
-        },
+        term: Term::app(globals.global(constructor), natural(payload)),
+        text: format!("Integer.{constructor}<{payload}>"),
     }
 }
 
-fn written_app(function: &str, left: Written, right: Written) -> Written {
+fn written_app(globals: &Globals, function: &str, left: Written, right: Written) -> Written {
     Written {
         text: format!("{function}<{}, {}>", left.text, right.text),
-        term: app2(function, left.term, right.term),
+        term: Term::app(Term::app(globals.global(function), left.term), right.term),
     }
 }
 
 /// The statement a lemma cited for `proposition` must have (PROOF-LEMMAS):
 ///
 /// ```text
-/// Π (x_i : Integer for each parameter it mentions, in order). formula
+/// Π (one binder per parameter it mentions, in order). formula
 /// ```
 ///
-/// where each atom is written as it reads: `l <= r` is `Le<l, r>`, `l < r`
-/// is `Lt<l, r>`, `l >= r` is `Le<r, l>`, `l > r` is `Lt<r, l>` and `l == r`
-/// is `Eq<Integer, l, r>`. A side is the sum of its terms in order, `x`, `mul<x, y>`,
-/// or `scale<c, ..>` for a coefficient other than one, then `add<.., c>` for
-/// a constant. Conjunctions are `And` and disjunctions `Or`. Also returns that
-/// type as Kush source, `total fn lemma(x: Integer, ..) -> T`.
+/// - A parameter is an `Integer`, a `Bool` parameter used as an atom is a
+///   `Bool`, and the length of a buffer parameter `xs` is an `Integer`
+///   `len_xs` in its place.
+/// - Each atom is written as it reads: `l <= r` is `Le<l, r>`, `l < r` is
+///   `Lt<l, r>`, `l >= r` is `Le<r, l>`, `l > r` is `Lt<r, l>`, `l == r` is
+///   `Eq<Integer, l, r>`, `l != r` is `Ne<l, r>`, and a Bool atom `b` (`!b`)
+///   is `Eq<Bool, b, true>` (`false`).
+/// - A side is the sum of its terms in order: `x`, `mul<x, y>`,
+///   `rem<x, Integer.Pos<k>>`, or `scale<c, ..>` for a coefficient other than
+///   one, then `add<.., c>` for a constant.
+/// - Conjunctions are `And` and disjunctions `Or`.
+///
+/// Also returns that type as Kush source, `total fn lemma(x: Integer, ..) -> T`.
 pub(crate) fn lemma_statement(
     proposition: &crate::facts::Proposition,
+    globals: &Globals,
 ) -> Result<(Term, String), String> {
     use crate::facts::{ParamLinear, ParamTerm};
     use crate::lexer::Kind;
-    if !proposition.booleans.is_empty() {
-        return Err("a lemma cannot be cited for a proposition with Bool atoms yet".into());
-    }
-    let mut parameters = std::collections::BTreeSet::new();
+    // A binder is a parameter (kind 0) or its length (kind 1).
+    let mut binders = std::collections::BTreeSet::new();
     for (left, _, right) in proposition.disjuncts.iter().flatten() {
         for term in left.coefficients.keys().chain(right.coefficients.keys()) {
             match *term {
                 ParamTerm::Zero => {}
-                ParamTerm::Param(i) => {
-                    parameters.insert(i);
-                }
-                ParamTerm::Rem(i, _) => {
-                    parameters.insert(i);
+                ParamTerm::Param(i) | ParamTerm::Rem(i, _) => {
+                    binders.insert((i, 0));
                 }
                 ParamTerm::Product(i, j) => {
-                    parameters.insert(i);
-                    parameters.insert(j);
+                    binders.insert((i, 0));
+                    binders.insert((j, 0));
                 }
-                ParamTerm::Len(_) => {
-                    return Err(
-                        "a lemma cannot be cited for a proposition about a length yet".into(),
-                    );
+                ParamTerm::Len(i) => {
+                    binders.insert((i, 1));
                 }
             }
         }
     }
-    let parameters = parameters.into_iter().collect::<Vec<_>>();
-    let name = |index: usize| {
-        proposition
+    let binders = binders.into_iter().collect::<Vec<_>>();
+    let name = |(index, kind): (usize, u8)| {
+        let base = proposition
             .names
             .get(index)
             .cloned()
-            .unwrap_or_else(|| format!("x{index}"))
+            .unwrap_or_else(|| format!("x{index}"));
+        if kind == 1 {
+            format!("len_{base}")
+        } else {
+            base
+        }
     };
-    let depth = parameters.len();
-    let variable = |index: usize| Written {
-        term: Term::Var(depth - 1 - parameters.binary_search(&index).expect("bound parameter")),
-        text: name(index),
+    let boolean = |key: (usize, u8)| key.1 == 0 && proposition.booleans.contains(&key.0);
+    let depth = binders.len();
+    let variable = |key: (usize, u8)| Written {
+        term: Term::Var(depth - 1 - binders.binary_search(&key).expect("bound parameter")),
+        text: name(key),
     };
     let side = |linear: &ParamLinear| -> Written {
         let mut sum: Option<Written> = None;
         for (&term, &coefficient) in &linear.coefficients {
             let base = match term {
-                ParamTerm::Param(i) => variable(i),
-                ParamTerm::Product(i, j) => written_app("mul", variable(i), variable(j)),
-                ParamTerm::Rem(i, k) => written_app("rem", variable(i), written_integer(k)),
-                ParamTerm::Zero | ParamTerm::Len(_) => continue,
+                ParamTerm::Param(i) => variable((i, 0)),
+                ParamTerm::Len(i) => variable((i, 1)),
+                ParamTerm::Product(i, j) => {
+                    written_app(globals, "mul", variable((i, 0)), variable((j, 0)))
+                }
+                ParamTerm::Rem(i, k) => written_app(
+                    globals,
+                    "rem",
+                    variable((i, 0)),
+                    written_integer(globals, k),
+                ),
+                ParamTerm::Zero => continue,
             };
             if coefficient == 0 {
                 continue;
@@ -262,64 +322,98 @@ pub(crate) fn lemma_statement(
             let scaled = if coefficient == 1 {
                 base
             } else {
-                written_app("scale", written_integer(coefficient), base)
+                written_app(
+                    globals,
+                    "scale",
+                    written_integer(globals, coefficient),
+                    base,
+                )
             };
             sum = Some(match sum {
                 None => scaled,
-                Some(sum) => written_app("add", sum, scaled),
+                Some(sum) => written_app(globals, "add", sum, scaled),
             });
         }
         match sum {
-            None => written_integer(linear.constant),
+            None => written_integer(globals, linear.constant),
             Some(sum) if linear.constant == 0 => sum,
-            Some(sum) => written_app("add", sum, written_integer(linear.constant)),
+            Some(sum) => written_app(
+                globals,
+                "add",
+                sum,
+                written_integer(globals, linear.constant),
+            ),
         }
     };
-    let atom = |left: &ParamLinear, op: &Kind, right: &ParamLinear| -> Result<Written, String> {
+    let atom = |left: &ParamLinear, op: &Kind, right: &ParamLinear| -> Written {
+        // A Bool atom is `b == 1` or `b == 0`.
+        if let (Some((&ParamTerm::Param(b), &1)), true, true) = (
+            left.coefficients.iter().next(),
+            left.coefficients.len() == 1 && left.constant == 0 && *op == Kind::EqEq,
+            right.coefficients.is_empty(),
+        ) && boolean((b, 0))
+        {
+            let truth = right.constant != 0;
+            let b = variable((b, 0));
+            return Written {
+                text: format!("Eq<Bool, {}, {truth}>", b.text),
+                term: Term::eq(Term::bool_type(), b.term, Term::boolean(truth)),
+            };
+        }
         let (left, right) = (side(left), side(right));
-        Ok(match op {
-            Kind::Le => written_app("Le", left, right),
-            Kind::Lt => written_app("Lt", left, right),
-            Kind::Ge => written_app("Le", right, left),
-            Kind::Gt => written_app("Lt", right, left),
-            Kind::EqEq => Written {
+        match op {
+            Kind::Le => written_app(globals, "Le", left, right),
+            Kind::Lt => written_app(globals, "Lt", left, right),
+            Kind::Ge => written_app(globals, "Le", right, left),
+            Kind::Gt => written_app(globals, "Lt", right, left),
+            Kind::Ne => written_app(globals, "Ne", left, right),
+            _ => Written {
                 text: format!("Eq<Integer, {}, {}>", left.text, right.text),
-                term: Term::eq(Term::global("Integer"), left.term, right.term),
+                term: Term::eq(globals.global("Integer"), left.term, right.term),
             },
-            _ => return Err("a lemma cannot be cited for a proposition with '!=' yet".into()),
-        })
+        }
     };
     let fold = |items: Vec<Written>, connective: &str, unit: &str| -> Written {
         let mut items = items.into_iter().rev();
         let Some(last) = items.next() else {
             return Written {
-                term: Term::global(unit),
+                term: globals.global(unit),
                 text: unit.to_owned(),
             };
         };
-        items.fold(last, |rest, item| written_app(connective, item, rest))
+        items.fold(last, |rest, item| {
+            written_app(globals, connective, item, rest)
+        })
     };
     let mut disjuncts = Vec::new();
     for conjunction in &proposition.disjuncts {
         let atoms = conjunction
             .iter()
             .map(|(left, op, right)| atom(left, op, right))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Vec<_>>();
         disjuncts.push(fold(atoms, "And", "True"));
     }
     let body = fold(disjuncts, "Or", "False");
     let mut term = body.term;
-    for _ in &parameters {
-        term = Term::pi(Term::global("Integer"), term);
+    for key in binders.iter().rev() {
+        let ty = if boolean(*key) {
+            Term::bool_type()
+        } else {
+            globals.global("Integer")
+        };
+        term = Term::pi(ty, term);
     }
-    let binders = parameters
+    let written = binders
         .iter()
-        .map(|&index| format!("{}: Integer", name(index)))
+        .map(|&key| {
+            let ty = if boolean(key) { "Bool" } else { "Integer" };
+            format!("{}: {ty}", name(key))
+        })
         .collect::<Vec<_>>()
         .join(", ");
     Ok((
         term,
-        format!("total fn lemma({binders}) -> {} ! {{}}", body.text),
+        format!("total fn lemma({written}) -> {} ! {{}}", body.text),
     ))
 }
 

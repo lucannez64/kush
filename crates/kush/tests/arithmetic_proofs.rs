@@ -117,12 +117,13 @@ fn false_or_nonlinear_obligations_stay_rejected() {
         "#,
         "cannot prove",
     );
-    // Nonlinear arithmetic is not reinterpreted as a linear fact: a product
-    // needs a cited lemma (PROOF-LEMMAS).
+    // Nonlinear arithmetic is not reinterpreted as a linear fact: a product of
+    // two unknowns needs a cited lemma (PROOF-LEMMAS).
     rejects(
         r#"
         fn bad(x: i64, y: i64, erased p: { x * y <= 4 }) -> i64 ! {} { x + y }
-        fn main() -> i64 ! {} { bad(1, 2, _) }
+        fn caller(a: i64, b: i64) -> i64 ! {} { bad(a, b, _) }
+        fn main() -> i64 ! {} { caller(1, 2) }
         "#,
         "products of variables are outside the linear solver",
     );

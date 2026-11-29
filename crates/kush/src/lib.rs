@@ -35,6 +35,7 @@ pub mod parser;
 pub mod program;
 pub mod project;
 mod proof_cache;
+mod lemmas;
 pub mod refinement_kernel;
 pub mod resolve;
 #[cfg(test)]

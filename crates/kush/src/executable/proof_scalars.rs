@@ -79,9 +79,10 @@ impl Checker<'_, '_> {
                     ParamTerm::Zero => Linear::constant(1),
                     ParamTerm::Param(i) => Linear::variable(Term::Var(params[*i], 0)),
                     ParamTerm::Len(i) => Linear::variable(Term::Len(params[*i], 0)),
-                    // The solver has no product term: the atom is dropped,
-                    // which only weakens the hypothesis.
-                    ParamTerm::Product(..) => return None,
+                    ParamTerm::Product(i, j) => Linear::variable(crate::facts::mul_term(
+                        Term::Var(params[*i], 0),
+                        Term::Var(params[*j], 0),
+                    )),
                     ParamTerm::Rem(i, k) => {
                         Linear::variable(crate::facts::rem_term(Term::Var(params[*i], 0), *k))
                     }
@@ -128,6 +129,9 @@ impl Checker<'_, '_> {
         span: Span,
     ) -> Result<()> {
         use crate::facts::{Linear, ParamLinear, ParamTerm, Term};
+        // A cited lemma that is not the statement itself, to combine with
+        // the facts (PROOF-LEMMAS-FACTS): its global and source name.
+        let mut hint = None;
         match &evidence.kind {
             ast::ExprKind::Name(name) if name == "_" => {}
             ast::ExprKind::Name(_)
@@ -144,21 +148,23 @@ impl Checker<'_, '_> {
                     .and_then(|id| self.logical.names.get(&id))
                     .filter(|global| self.logical.kernel.definition_type(global).is_some()) =>
             {
-                let (statement, wanted) = crate::refinement_kernel::lemma_statement(proposition)
-                    .map_err(|message| Diagnostic::new(evidence.span, message))?;
-                return self
-                    .logical
-                    .kernel
-                    .check_closed(&crate::kernel::Term::global(global.as_str()), &statement)
-                    .map_err(|_| {
-                        Diagnostic::new(
-                            evidence.span,
-                            format!(
-                                "the lemma '{name}' does not prove '{}': it needs the type `{wanted}` (over std.integers)",
-                                proposition.text
-                            ),
-                        )
-                    });
+                let globals = self.integer_globals().ok_or_else(|| {
+                    Diagnostic::new(
+                        evidence.span,
+                        "a lemma is stated over std.integers; import what it uses from there (for example 'use std.integers.sq_nonneg;')",
+                    )
+                })?;
+                if let Ok((statement, _)) =
+                    crate::refinement_kernel::lemma_statement(proposition, &globals)
+                    && self
+                        .logical
+                        .kernel
+                        .check_closed(&crate::kernel::Term::global(global.as_str()), &statement)
+                        .is_ok()
+                {
+                    return Ok(());
+                }
+                hint = Some((global.clone(), name.clone(), globals));
             }
             _ => {
                 return Err(Diagnostic::new(
@@ -218,17 +224,22 @@ impl Checker<'_, '_> {
                                     )
                                 })?
                         }
-                        ParamTerm::Product(..) => {
-                            let wanted = crate::refinement_kernel::lemma_statement(proposition)
-                                .map(|(_, wanted)| format!(": cite a lemma of type `{wanted}` (std.integers.sq_nonneg proves x * x >= 0)"))
-                                .unwrap_or_default();
-                            return Err(Diagnostic::new(
-                                span,
-                                format!(
-                                    "cannot prove '{}' from context: products of variables are outside the linear solver{wanted}",
-                                    proposition.text
-                                ),
-                            ));
+                        ParamTerm::Product(i, j) => {
+                            let factor = |index: usize| {
+                                self.facts.linear(&arguments[index]).ok_or_else(|| {
+                                    Diagnostic::new(
+                                        arguments[index].span,
+                                        "this argument appears in a product in a proof obligation; pass a local or a constant",
+                                    )
+                                })
+                            };
+                            let (left, right) = (factor(*i)?, factor(*j)?);
+                            crate::facts::linear_mul(&left, &right).ok_or_else(|| {
+                                Diagnostic::new(
+                                    span,
+                                    "the factors of this product are not single terms; pass locals or constants",
+                                )
+                            })?
                         }
                     };
                         expression = expression.add_scaled(&part, *coefficient).ok_or_else(|| {
@@ -246,20 +257,124 @@ impl Checker<'_, '_> {
             }
             goal = crate::facts::dnf_or(goal, part).ok_or_else(overflow)?;
         }
-        let Some(certificates) = self.facts.certify(&goal, span, &proposition.text) else {
-            let known = self.facts.snapshot_formula(&goal);
+        let extended;
+        let facts = match &hint {
+            Some((global, name, globals)) => {
+                extended = self.facts_with_lemma(global, name, globals, &goal, evidence.span)?;
+                &extended
+            }
+            None => &self.facts,
+        };
+        let Some(certificates) = facts.certify(&goal, span, &proposition.text) else {
+            let known = facts.snapshot_formula(&goal);
             let names = (0..self.locals.len())
                 .map(|s| self.local_name(s))
                 .collect::<Vec<_>>();
-            return Err(crate::facts::failure(
-                span,
-                &proposition.text,
-                &known,
-                &|slot| names[slot].clone(),
-            ));
+            let mut error =
+                crate::facts::failure(span, &proposition.text, &known, &|slot| names[slot].clone());
+            let wanted = crate::refinement_kernel::lemma_statement(
+                proposition,
+                &crate::refinement_kernel::Globals::plain(),
+            )
+            .map(|(_, wanted)| wanted);
+            if let Some((_, name, _)) = &hint {
+                error.message = format!(
+                    "the lemma '{name}' does not prove '{}': its type is not `{}`, and its instances on the terms here do not let the solver prove it",
+                    proposition.text,
+                    wanted.unwrap_or_default()
+                );
+            } else if goal.iter().flatten().any(|c| {
+                c.coefficients
+                    .keys()
+                    .any(|term| matches!(term, crate::facts::Term::Mul(_)))
+            }) && let Ok(wanted) = wanted
+            {
+                error.message = format!(
+                    "{}; products of variables are outside the linear solver: cite a lemma of type `{wanted}`, or one whose conclusion is a fact about this product (std.integers.sq_nonneg proves x * x >= 0)",
+                    error.message
+                );
+            }
+            return Err(error);
         };
         self.functions.certificates.extend(certificates);
         Ok(())
+    }
+    /// The kernel globals of `std.integers`, found by module, when the
+    /// program loaded it.
+    pub(super) fn integer_globals(&self) -> Option<crate::refinement_kernel::Globals> {
+        let in_std = |id: BindingId| {
+            self.resolution
+                .unit_of
+                .get(&id)
+                .and_then(|unit| self.resolution.units.get(*unit))
+                .is_some_and(|path| path.as_slice() == ["std", "integers"])
+        };
+        let maps = [
+            &self.logical.names,
+            &self.logical.data,
+            &self.logical.constructors,
+        ];
+        crate::refinement_kernel::Globals::find(|wanted| {
+            maps.iter().find_map(|map| {
+                map.iter().find_map(|(id, global)| {
+                    let name = &self.resolution.bindings[*id].name;
+                    let short = name.rsplit('.').next().unwrap_or(name);
+                    (in_std(*id) && short == wanted).then(|| global.clone())
+                })
+            })
+        })
+    }
+    /// The facts here plus the conclusions of the instances of `lemma` whose
+    /// premises they prove (PROOF-LEMMAS-FACTS, see `crate::lemmas`).
+    fn facts_with_lemma(
+        &mut self,
+        lemma: &str,
+        name: &str,
+        globals: &crate::refinement_kernel::Globals,
+        goal: &crate::facts::Dnf,
+        span: Span,
+    ) -> Result<crate::facts::Facts> {
+        let ty = self
+            .logical
+            .kernel
+            .definition_type(lemma)
+            .cloned()
+            .expect("a defined lemma");
+        let shape = crate::lemmas::read(&ty, globals).map_err(|message| {
+            Diagnostic::new(
+                span,
+                format!("the lemma '{name}' cannot be used here: {message}"),
+            )
+        })?;
+        let mut terms = std::collections::BTreeSet::new();
+        for constraint in goal
+            .iter()
+            .flatten()
+            .chain(self.facts.snapshot_formula(goal).iter())
+        {
+            terms.extend(constraint.coefficients.keys().copied());
+        }
+        let mut facts = self.facts.clone();
+        let obligation = format!("a premise of lemma '{name}'");
+        for binding in shape.instances(&terms) {
+            let (premises, conclusion) = shape.instance(&binding);
+            let mut proved = Vec::new();
+            let mut all = true;
+            for premise in &premises {
+                match self.facts.certify(premise, span, &obligation) {
+                    Some(certificates) => proved.extend(certificates),
+                    None => {
+                        all = false;
+                        break;
+                    }
+                }
+            }
+            if all {
+                self.functions.certificates.extend(proved);
+                facts.add_formula(conclusion);
+            }
+        }
+        Ok(facts)
     }
     /// All kernel binders in scope order, each paired with its hypothesis type.
     pub(super) fn kernel_bindings(&self) -> Vec<(BindingId, Term)> {

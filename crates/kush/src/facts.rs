@@ -54,6 +54,73 @@ pub(crate) enum Term {
     /// `base % k` for a constant `k > 0` (PROOF-LEMMAS-REM), interned, see
     /// [`rem_of`]. The solver knows only its range, `-(k-1) ..= k-1`.
     Rem(u32),
+    /// The product of two terms (PROOF-LEMMAS-FACTS), interned, see
+    /// [`mul_of`]. The solver knows its range when both factors have one;
+    /// anything else comes from a cited lemma.
+    Mul(u32),
+}
+
+type MulTable = std::sync::Mutex<(
+    Vec<(Term, Term)>,
+    std::collections::HashMap<(Term, Term), u32>,
+)>;
+
+fn mul_table() -> &'static MulTable {
+    static TABLE: std::sync::OnceLock<MulTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(Default::default)
+}
+
+/// The term `a * b`, with its factors in a canonical order.
+pub(crate) fn mul_term(a: Term, b: Term) -> Term {
+    let key = if a <= b { (a, b) } else { (b, a) };
+    let mut table = mul_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(id) = table.1.get(&key) {
+        return Term::Mul(*id);
+    }
+    let id = u32::try_from(table.0.len()).expect("product table overflow");
+    table.0.push(key);
+    table.1.insert(key, id);
+    Term::Mul(id)
+}
+
+/// The factors of an interned product.
+pub(crate) fn mul_of(id: u32) -> (Term, Term) {
+    mul_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .0[id as usize]
+}
+
+/// The range of a product of two ranges.
+pub(crate) fn product_range(a: (i128, i128), b: (i128, i128)) -> Option<(i128, i128)> {
+    let corners = [
+        a.0.checked_mul(b.0)?,
+        a.0.checked_mul(b.1)?,
+        a.1.checked_mul(b.0)?,
+        a.1.checked_mul(b.1)?,
+    ];
+    Some((*corners.iter().min()?, *corners.iter().max()?))
+}
+
+/// `left * right` for linear values: a constant scales, two scaled single
+/// terms give a scaled [`Term::Mul`], anything else has no linear form.
+pub(crate) fn linear_mul(left: &Linear, right: &Linear) -> Option<Linear> {
+    if left.is_constant() {
+        return right.clone().scale(left.constant);
+    }
+    if right.is_constant() {
+        return left.clone().scale(right.constant);
+    }
+    let single = |value: &Linear| match value.coefficients.iter().next() {
+        Some((term, coefficient)) if value.coefficients.len() == 1 && value.constant == 0 => {
+            Some((*term, *coefficient))
+        }
+        _ => None,
+    };
+    let ((a, c), (b, d)) = (single(left)?, single(right)?);
+    Linear::variable(mul_term(a, b)).scale(c.checked_mul(d)?)
 }
 
 type RemTable = std::sync::Mutex<(
@@ -480,10 +547,17 @@ impl Certificate {
         // A remainder's base is a term of the certificate too.
         let mut pending = terms.iter().copied().collect::<Vec<_>>();
         while let Some(term) = pending.pop() {
-            if let Term::Rem(id) = term {
-                let base = rem_of(id).0;
-                if terms.insert(base) {
-                    pending.push(base);
+            let parts = match term {
+                Term::Rem(id) => vec![rem_of(id).0],
+                Term::Mul(id) => {
+                    let (a, b) = mul_of(id);
+                    vec![a, b]
+                }
+                _ => Vec::new(),
+            };
+            for part in parts {
+                if terms.insert(part) {
+                    pending.push(part);
                 }
             }
         }
@@ -1099,28 +1173,55 @@ impl Facts {
     /// range for a local (`i64` ones included), `0..=i64::MAX` for a length,
     /// and the noted range of a path. A term with no known type gets none.
     fn with_ranges(&self, mut certificate: Certificate) -> Certificate {
-        let ranges = self.ranges.borrow();
-        let wide = self.wide.borrow();
-        let paths = self.term_ranges.borrow();
-        let i64_range = (i128::from(i64::MIN), i128::from(i64::MAX));
         certificate.ranges = certificate
             .terms()
             .into_iter()
             .filter_map(|term| {
-                let (low, high) = match term {
-                    Term::Var(slot, _) => ranges
-                        .get(&slot)
-                        .copied()
-                        .or_else(|| wide.contains(&slot).then_some(i64_range))?,
-                    Term::Len(..) => (0, i128::from(i64::MAX)),
-                    Term::Path(_) => *paths.get(&term)?,
-                    Term::Rem(id) => rem_range(rem_of(id).1),
-                    Term::Zero => return None,
-                };
+                let (low, high) = self.machine_range(term)?;
                 Some((term, low, high))
             })
             .collect();
         certificate
+    }
+    /// The machine range of a term, `i64` locals included.
+    fn machine_range(&self, term: Term) -> Option<(i128, i128)> {
+        let i64_range = (i128::from(i64::MIN), i128::from(i64::MAX));
+        match term {
+            Term::Var(slot, _) => self
+                .ranges
+                .borrow()
+                .get(&slot)
+                .copied()
+                .or_else(|| self.wide.borrow().contains(&slot).then_some(i64_range)),
+            Term::Len(..) => Some((0, i128::from(i64::MAX))),
+            Term::Path(_) => self.term_ranges.borrow().get(&term).copied(),
+            Term::Rem(id) => Some(rem_range(rem_of(id).1)),
+            Term::Mul(id) => {
+                let (a, b) = mul_of(id);
+                product_range(self.machine_range(a)?, self.machine_range(b)?)
+            }
+            Term::Zero => None,
+        }
+    }
+    /// The range the solver adds for a term: as [`Self::machine_range`], but
+    /// an `i64` local gets none (it would only slow the search), and a length
+    /// has no upper bound.
+    fn solver_range(&self, term: Term) -> Option<(i128, i128)> {
+        match term {
+            Term::Len(..) => Some((0, i128::MAX)),
+            Term::Var(slot, _) => self.ranges.borrow().get(&slot).copied(),
+            Term::Path(_) => self.term_ranges.borrow().get(&term).copied(),
+            Term::Rem(id) => Some(rem_range(rem_of(id).1)),
+            Term::Mul(id) => {
+                let (a, b) = mul_of(id);
+                let (a, b) = (self.solver_range(a)?, self.solver_range(b)?);
+                if a.1 == i128::MAX || b.1 == i128::MAX {
+                    return None;
+                }
+                product_range(a, b)
+            }
+            Term::Zero => None,
+        }
     }
     /// Facts plus implicit ranges for every term of `goal` and of the
     /// disjunctive facts.
@@ -1178,16 +1279,9 @@ impl Facts {
                     l.sub(&r)
                 }
             }
-            ExprKind::Binary(Kind::Star, l, r) => {
-                let (l, r) = (self.linear(l)?, self.linear(r)?);
-                if l.is_constant() {
-                    r.scale(l.constant)
-                } else if r.is_constant() {
-                    l.scale(r.constant)
-                } else {
-                    None
-                }
-            }
+            // A product of two terms is a term of its own (PROOF-LEMMAS-FACTS):
+            // the checked `*` computes the exact product.
+            ExprKind::Binary(Kind::Star, l, r) => linear_mul(&self.linear(l)?, &self.linear(r)?),
             // `x % k` for a constant `k > 0`: a term with a known range
             // (PROOF-LEMMAS-REM). The checked `%` computes exactly this.
             ExprKind::Binary(Kind::Percent, l, r) => {
@@ -1527,21 +1621,10 @@ impl Facts {
         }
         terms.sort();
         terms.dedup();
-        let ranges = self.ranges.borrow();
         let mut out = Vec::new();
         for term in terms {
-            let (low, high) = match term {
-                Term::Len(..) => (0, i128::MAX),
-                Term::Var(slot, _) => match ranges.get(&slot) {
-                    Some(range) => *range,
-                    None => continue,
-                },
-                Term::Path(_) => match self.term_ranges.borrow().get(&term) {
-                    Some(range) => *range,
-                    None => continue,
-                },
-                Term::Rem(id) => rem_range(rem_of(id).1),
-                Term::Zero => continue,
+            let Some((low, high)) = self.solver_range(term) else {
+                continue;
             };
             // -term <= -low, and term <= high when bounded.
             out.push(Constraint {
@@ -2901,6 +2984,10 @@ pub(crate) fn describe(term: Term, names: &dyn Fn(usize) -> String) -> String {
             let (base, k) = rem_of(id);
             format!("{} % {k}", describe(base, names))
         }
+        Term::Mul(id) => {
+            let (a, b) = mul_of(id);
+            format!("{} * {}", describe(a, names), describe(b, names))
+        }
     }
 }
 
@@ -3089,6 +3176,18 @@ mod tests {
         assert!(refute_system(&system, None).is_some());
         let related = [inequality(&[(x, 1)], 5), inequality(&[(x, -1)], -6)];
         assert!(refute_system(&related, Some(1)).is_some());
+    }
+
+    #[test]
+    fn product_ranges_take_the_extreme_corners() {
+        assert_eq!(product_range((0, 255), (0, 255)), Some((0, 65025)));
+        assert_eq!(product_range((-3, 2), (-5, 4)), Some((-12, 15)));
+        assert_eq!(product_range((i128::MIN, 0), (2, 2)), None);
+        // A product term interns once, in either order.
+        let (a, b) = (Term::Var(1, 0), Term::Var(2, 0));
+        assert_eq!(mul_term(a, b), mul_term(b, a));
+        assert_eq!(rem_term(a, 8), rem_term(a, 8));
+        assert_ne!(rem_term(a, 8), rem_term(a, 7));
     }
 
     fn certificate(hypotheses: Vec<Constraint>, goal: Constraint) -> Certificate {

@@ -47,55 +47,158 @@ fn the_solver_failure_suggests_the_lemma_type() {
     rejects(
         r#"
         fn root(x: i64, erased p: { x * x >= 0 }) -> i64 ! {} { x }
-        fn main() -> i64 ! {} { root(3, _) }
+        fn caller(a: i64) -> i64 ! {} { root(a, _) }
+        fn main() -> i64 ! {} { caller(3) }
     "#,
         "cite a lemma of type `total fn lemma(x: Integer) -> Le<Integer.Pos<0>, mul<x, x>> ! {}`",
     );
 }
 
 #[test]
-fn a_lemma_of_another_statement_is_rejected() {
+fn a_product_of_constants_folds() {
+    let source = r#"
+        fn root(x: i64, erased p: { x * x >= 0 }) -> i64 ! {} { x }
+        fn main() -> i64 ! {} { root(3, _) }
+    "#;
+    assert_eq!(value(source), 3);
+}
+
+#[test]
+fn a_lemma_that_does_not_apply_is_rejected() {
+    // sq_nonneg is about a * a; nothing here is a square.
     rejects(
         r#"
         use std.integers.sq_nonneg;
         fn pos(x: i64, y: i64, erased p: { x * y >= 0 }) -> i64 ! {} { x }
-        fn main() -> i64 ! {} { pos(3, 4, sq_nonneg) }
+        fn caller(a: i64, b: i64) -> i64 ! {} { pos(a, b, sq_nonneg) }
+        fn main() -> i64 ! {} { caller(3, 4) }
     "#,
-        "it needs the type `total fn lemma(x: Integer, y: Integer) -> Le<Integer.Pos<0>, mul<x, y>> ! {}`",
+        "its type is not `total fn lemma(x: Integer, y: Integer) -> Le<Integer.Pos<0>, mul<x, y>> ! {}`",
     );
-    rejects(
-        r#"
+}
+
+/// PROOF-LEMMAS-FACTS: a lemma that is not the statement combines with the
+/// facts at the call.
+#[test]
+fn a_scaled_square_follows_from_the_square_lemma() {
+    let source = r#"
         use std.integers.sq_nonneg;
         fn root(x: i64, erased p: { 2 * x * x >= 0 }) -> i64 ! {} { x }
-        fn main() -> i64 ! {} { root(5, sq_nonneg) }
-    "#,
-        "scale<Integer.Pos<2>, mul<x, x>>",
+        fn caller(a: i64) -> i64 ! {} { root(a, sq_nonneg) }
+        fn main() -> i64 ! {} { caller(5) }
+    "#;
+    assert_eq!(value(source), 5);
+}
+
+#[test]
+fn a_computed_square_is_a_fact_for_the_lemma() {
+    let source = r#"
+        use std.integers.sq_nonneg;
+        fn nonneg(x: i64, erased p: { x >= 0 }) -> i64 ! {} { x }
+        fn square(a: i64, erased q: { 0 <= a && a <= 100 }) -> i64 ! {} {
+            let s = a * a;
+            nonneg(s, sq_nonneg)
+        }
+        fn main() -> i64 ! {} { square(7, _) }
+    "#;
+    assert_eq!(value(source), 49);
+    // Without the lemma the solver knows s == a * a, but not its sign.
+    rejects(
+        &source.replace("nonneg(s, sq_nonneg)", "nonneg(s, _)"),
+        "cannot prove",
     );
 }
 
 #[test]
-fn a_lemma_cannot_stand_for_a_bool_proposition() {
+fn a_lemma_premise_is_proved_from_the_facts() {
+    // The premise 1 <= a must hold at the call for the conclusion to count.
+    let source = r#"
+        use std.integers.Integer;
+        use std.integers.Le;
+        use std.integers.mul;
+        use std.integers.sq_nonneg;
+        total fn positive_square(a: Integer, h: Le<Integer.Pos<1>, a>) -> Le<Integer.Pos<0>, mul<a, a>> ! {} {
+            sq_nonneg(a)
+        }
+        fn nonneg(x: i64, erased p: { x >= 0 }) -> i64 ! {} { x }
+        fn square(a: i64) -> i64 ! {} {
+            if a >= 1 { nonneg(a * a, positive_square) } else { 0 }
+        }
+        fn main() -> i64 ! {} { square(6) }
+    "#;
+    assert_eq!(value(source), 36);
+    rejects(
+        &source.replace("if a >= 1 {", "if a >= 0 {"),
+        "its instances on the terms here do not let the solver prove it",
+    );
+}
+
+#[test]
+fn bool_ne_and_length_statements_are_written_out() {
     rejects(
         r#"
         use std.integers.sq_nonneg;
         fn flag(b: Bool, erased p: { b }) -> i64 ! {} { 0 }
-        fn main() -> i64 ! {} { flag(true, sq_nonneg) }
+        fn caller(c: Bool) -> i64 ! {} { flag(c, sq_nonneg) }
+        fn main() -> i64 ! {} { caller(true) }
     "#,
-        "a lemma cannot be cited for a proposition with Bool atoms yet",
+        "`total fn lemma(b: Bool) -> Eq<Bool, b, true> ! {}`",
+    );
+    rejects(
+        r#"
+        use std.integers.sq_nonneg;
+        fn apart(x: i64, y: i64, erased p: { x != y }) -> i64 ! {} { 0 }
+        fn caller(a: i64, b: i64) -> i64 ! {} { apart(a, b, sq_nonneg) }
+        fn main() -> i64 ! {} { caller(1, 2) }
+    "#,
+        "`total fn lemma(x: Integer, y: Integer) -> Ne<x, y> ! {}`",
     );
 }
 
 #[test]
-fn a_product_hypothesis_only_weakens_the_body() {
-    // The callee cannot use its product precondition, but linear facts
-    // around it still hold.
+fn a_ne_lemma_is_cited_directly() {
+    let source = r#"
+        use std.integers.Integer;
+        use std.integers.Lt;
+        use std.integers.Ne;
+        use std.integers.Or;
+        use std.integers.mul;
+        use std.integers.sq_nonneg;
+        total fn square_not_minus_one(x: Integer) -> Ne<mul<x, x>, Integer.NegSucc<0>> ! {} {
+            Or.Right::<Lt<mul<x, x>, Integer.NegSucc<0>>, Lt<Integer.NegSucc<0>, mul<x, x>>>(sq_nonneg(x))
+        }
+        fn odd(x: i64, erased p: { x * x != -1 }) -> i64 ! {} { x }
+        fn caller(a: i64) -> i64 ! {} { odd(a, square_not_minus_one) }
+        fn main() -> i64 ! {} { caller(4) }
+    "#;
+    assert_eq!(value(source), 4);
+}
+
+#[test]
+fn a_length_lemma_is_cited_directly() {
+    let source = r#"
+        use std.integers.Integer;
+        total fn same(len_v: Integer) -> Eq<Integer, len_v, len_v> ! {} { refl::<Integer>(len_v) }
+        fn sized(v: &Vec<i64>, erased p: { Vec.len(v) == Vec.len(v) }) -> i64 ! {} { v.len() }
+        fn main() -> i64 ! {alloc} {
+            let v: Vec<i64> = Vec.push(Vec.new(), 1);
+            sized(&v, same)
+        }
+    "#;
+    assert_eq!(value(source), 1);
+}
+
+#[test]
+fn a_product_hypothesis_is_a_fact_of_the_body() {
+    // The callee's product precondition is a fact about the same product
+    // term in its body.
     let source = r#"
         use std.integers.sq_nonneg;
-        fn take(x: i64, erased p: { x >= 0 }) -> i64 ! {} { x }
-        fn root(x: i64, erased p: { x * x >= 0 && x >= 0 }) -> i64 ! {} { take(x, _) }
-        fn main() -> i64 ! {} { if 2 >= 0 { 0 } else { 1 } }
+        fn take(y: i64, erased p: { y * y >= 0 }) -> i64 ! {} { y }
+        fn root(x: i64, erased p: { x * x >= 1 }) -> i64 ! {} { take(x, _) }
+        fn main() -> i64 ! {} { root(2, _) }
     "#;
-    assert_eq!(value(source), 0);
+    assert_eq!(value(source), 2);
 }
 
 // --- PROOF-LEMMAS-REM: `x % k` for a constant k > 0 -------------------------
