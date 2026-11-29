@@ -1847,17 +1847,14 @@ pub fn check_program(program: &crate::program::Program) -> Result<Executable> {
 }
 fn check_loaded_program(program: &crate::program::Program) -> Result<Executable> {
     let mut executable = check_loaded_unlowered(program)?;
-    // The loan-set checker runs on the unlowered program, but a program that
-    // suspension lowering rejects reports lowering's error. A program that
+    // The loan-set checker runs on the unlowered program, before suspension
+    // lowering, as the tree checker's loan rules did. A program that
     // `check_program` checks again with std.sched is checked then.
     let rechecked = executable.needs_scheduler && executable.sched_loop.is_none();
-    let loans = if rechecked {
-        Ok(())
-    } else {
-        crate::mir::loan_decide(&executable, 0)
-    };
+    if !rechecked {
+        crate::mir::loan_decide(&executable, 0)?;
+    }
     crate::suspend::lower(&mut executable)?;
-    loans?;
     Ok(executable)
 }
 

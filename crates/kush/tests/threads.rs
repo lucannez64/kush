@@ -242,7 +242,8 @@ fn thread_rules_are_checked() {
                 0
             }}"
         ),
-        "lent to a spawned task",
+        // The first child takes the exclusive view; the second cannot.
+        "use after move",
     );
     // Values whose allocator or environment another thread could reach.
     rejects(

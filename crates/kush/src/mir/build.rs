@@ -38,6 +38,7 @@ fn build_with(
     eligible(program, function)?;
     let mut builder = Builder {
         check: check.then(CheckState::default),
+        drop_kind: None,
         program,
         function,
         resources: Vec::new(),
@@ -382,6 +383,8 @@ struct Builder<'a> {
     installs_handlers: bool,
     /// Present for a check build (FND-BORROWCK-MIR).
     check: Option<CheckState>,
+    /// Why the next `Drop` drops, for the check MIR's diagnostics.
+    drop_kind: Option<super::DropKind>,
 }
 
 impl Builder<'_> {
@@ -734,6 +737,7 @@ impl Builder<'_> {
         );
         self.enter(live);
         self.assign(flag, Rvalue::Use(Operand::Constant(0, Type::Bool)), span);
+        self.note_drop_kind();
         self.terminate(
             TerminatorKind::Drop {
                 place: Place::local(value),
@@ -750,8 +754,17 @@ impl Builder<'_> {
         }
     }
     /// Run drop glue on a place, then continue in a new block.
+    /// Record why the `Drop` about to end the current block drops.
+    fn note_drop_kind(&mut self) {
+        if let (Some(kind), Some(current), Some(state)) =
+            (self.drop_kind, self.current, &mut self.check)
+        {
+            state.info.drop_kinds.insert(current, kind);
+        }
+    }
     fn drop_place(&mut self, place: Place, span: Span) {
         let next = self.new_block();
+        self.note_drop_kind();
         self.terminate(
             TerminatorKind::Drop {
                 place,
@@ -1161,16 +1174,19 @@ impl Builder<'_> {
                         Some(place) => place,
                         None => return Err("a drop of a constant".into()),
                     };
+                    self.drop_kind = Some(super::DropKind::Explicit);
                     self.drop_place(place, span);
+                    self.drop_kind = None;
                 } else if self.check.is_some()
                     && !matches!(value.ty, Type::Ref(..))
                     && let Some(place) = operand.place()
                 {
-                    // Dropping plain data does nothing at run time, but it
-                    // is a move for the borrow checker: the value may not be
-                    // borrowed. A reference owns nothing (R3a).
-                    let sink = self.temp(value.ty);
-                    self.assign(sink, Rvalue::Use(Operand::Move(place)), span);
+                    // Dropping plain data does nothing at run time, but for
+                    // the borrow checker the value may not be borrowed: the
+                    // check MIR drops it. A reference owns nothing (R3a).
+                    self.drop_kind = Some(super::DropKind::Explicit);
+                    self.drop_place(place, span);
+                    self.drop_kind = None;
                 }
                 Self::no_value(expr.ty)
             }
@@ -1704,6 +1720,17 @@ impl Builder<'_> {
                 } else {
                     RuntimeOp::HandlerCell
                 };
+                // The handler frame holds the closure until the pop: for the
+                // borrow checker, a copy of it stays live through the body,
+                // with the loans its captures take (FND-BORROWCK).
+                let held = (framed && self.check.is_some())
+                    .then(|| callable.place())
+                    .flatten()
+                    .map(|place| {
+                        let held = self.temp(handler.ty);
+                        self.assign(held, Rvalue::Use(Operand::Copy(place)), span);
+                        held
+                    });
                 // The push answers the activation's cell.
                 let pushed = self.runtime(op, vec![callable], Type::I64, span);
                 if let Some(cell) = cell {
@@ -1717,6 +1744,10 @@ impl Builder<'_> {
                     return Ok(None);
                 };
                 let value = self.settle(value, expr.ty, span);
+                if let Some(held) = held {
+                    let sink = self.temp(handler.ty);
+                    self.assign(sink, Rvalue::Use(Operand::Copy(Place::local(held))), span);
+                }
                 if framed {
                     self.runtime(RuntimeOp::HandlerPop, vec![], Type::Unit, span);
                 }
@@ -2055,7 +2086,9 @@ impl Builder<'_> {
                 let old = self.local_resource(*slot);
                 let value = if self.resource(old).is_some() {
                     let value = self.settle(value, replacement.ty, span);
+                    self.drop_kind = Some(super::DropKind::Replace);
                     self.cleanup_resource(old, span);
+                    self.drop_kind = None;
                     value
                 } else {
                     value

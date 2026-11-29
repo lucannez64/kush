@@ -7,6 +7,7 @@
 //! invalidates proof facts about the captured location.
 use kush::executable::{MemoryStats, check};
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(

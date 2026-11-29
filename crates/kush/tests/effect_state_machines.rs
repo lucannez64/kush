@@ -18,6 +18,7 @@ fn evaluate(source: &str) -> (i64, MemoryStats, String) {
     (result, stats, String::from_utf8(output).unwrap())
 }
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(

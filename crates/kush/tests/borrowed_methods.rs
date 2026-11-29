@@ -8,6 +8,7 @@
 
 use kush::executable::{MemoryStats, check};
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(
@@ -323,7 +324,7 @@ fn references_reject_temporaries_fields_storage_returns_and_owned_writes() {
         }
         fn main() -> Unit ! {} {}
         "#,
-        "escapes",
+        "would dangle",
     );
     // A shared read of an owning field through `&self` borrows the field in
     // place (docs/places.md); moving it out is still rejected below.

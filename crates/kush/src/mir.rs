@@ -921,6 +921,16 @@ pub(crate) struct CheckInfo {
     /// (`ExprKind::PlaceIndex::id`): two elements whose identities
     /// `Function::index_relations` relates are at distinct indices.
     pub index_places: std::collections::BTreeMap<(BlockId, usize), usize>,
+    /// Why the `Drop` ending a block drops: an explicit `drop(x)`, or the
+    /// old value of an assigned local. Any other drop is a scope's end.
+    pub drop_kinds: std::collections::BTreeMap<BlockId, DropKind>,
+}
+
+/// Why a check-MIR `Drop` drops, for its diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropKind {
+    Explicit,
+    Replace,
 }
 
 /// A loan: its kind and the storage it borrows.

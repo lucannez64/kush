@@ -5,6 +5,7 @@
 //! borrowed. Positive cases run in both backends with balanced allocations.
 use kush::executable::{MemoryStats, check};
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(
@@ -1227,7 +1228,7 @@ fn main() -> i64 ! {alloc} {
     let r = &mut h;
     f(r, &mut b[..])
 }"#,
-        "cannot create an exclusive view while a shared view retained by this expression",
+        "cannot create an exclusive",
     );
     rejects(
         r#"struct Win<'a> { view: &'a [i64], note: i64 }
@@ -1351,14 +1352,17 @@ fn main() -> i64 ! {{alloc}} {{
         39,
         "",
     );
-    rejects(
+    // FND-BORROWCK relaxation (user decision 2026-11-29): the exclusive
+    // borrow ends inside the first argument, before the second borrows `k`.
+    agrees(
         &format!(
             "{common}
 fn main() -> i64 ! {{}} {{
-    let mut k = Kernel {{ n: 0 }};
+    let mut k = Kernel {{ n: 1 }};
     both(if k.n > 0 {{ f(&mut k, 1) }} else {{ 0 }}, &k)
 }}"
         ),
-        "an exclusive '&mut [T]' view of it is live",
+        4,
+        "",
     );
 }

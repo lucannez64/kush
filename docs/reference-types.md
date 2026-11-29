@@ -472,6 +472,43 @@ remaining difference is one gap and some relaxations:
   - `DynArray.pop(a)` of an inline array while a view of `a` is live: `pop`
     takes a copy, and the view keeps seeing the unchanged original.
 
+### As built: BORROWCK, second part (the switch)
+
+The user accepted every relaxation above (2026-11-29). The old local rules
+are now off: `local_loan_rule` reports nothing unless `KUSH_OLD_LOANS=on`
+asks for the tree checker's verdict, to compare. Two more fixes were needed
+first:
+- **Handler state.** For a capturing handler, the check MIR copies the
+  handler closure before `HandlerPush` and reads the copy at `HandlerPop`.
+  Its capture loans stay live through the handled body.
+- **Field writes through a parameter.** A function stores another
+  argument's own borrow into a written argument only through a parameter
+  lifetime named in the written type. Before, `steal(&mut h1, &h2)` made
+  `h1` borrow `h2` itself.
+
+The loan-set checker also runs before suspension lowering now, as the tree
+checker's local rules did, so its diagnostics come first.
+
+**Diagnostics.** Tests and `kush reject` examples match on the old wording,
+so the checker words each conflict the way the old rule for the same access
+did:
+- replacing a whole owner, moving it, dropping it (an explicit `drop`, the
+  old value of an assignment, or a scope's end, which `CheckInfo::drop_kinds`
+  tells apart);
+- writing through a reference, using a view, creating an element, range or
+  record borrow;
+- a closure cell, and a loan lent to a task;
+- a storage end, worded by what still holds the loan.
+
+38 tests changed fragments where the first conflict found is a different
+access than the old rule's, or where an old lifetime rule now reports first.
+Each still rejects. 11 rejection cases became accepting tests for the
+relaxations. The contract and reference chapter 6 have the new rows and
+rules.
+
+**Left for the third part:** deleting the 34 `local_loan_rule` sites, and
+the ancestry state they alone use, from `ownership.rs`.
+
 ## 6. What falls out
 
 1. **Parent and child.** The ancestry walk is not needed. A child holds its

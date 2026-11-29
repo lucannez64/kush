@@ -45,6 +45,10 @@ Rust unsafe code or permission to run an invalid access in native code.
 | shared parent view -> derived view by assignment -> drop parent -> use child | accept (R3a, user decision 2026-11-29, FND-BORROWCK-SWITCH): a shared view owns nothing, so dropping it is not an access; the child keeps the owner's loan, so owner writes, replacement, moves and drops still reject while the child is live |
 | `let mut` view or reference -> rebind to other storage -> mutate the first owner -> use the binding | accept (R3b): the binding now borrows only its new storage; mutating the new owner, or ending its storage, while the binding is live rejects; after a branch that may rebind, both owners stay borrowed |
 | `&T` or `&mut T` local -> last use -> owner write | accept (R3c): reference locals are released at their last use, like views |
+| receiver or parent view used (even exclusively) in its own call's argument, a subview's bounds or an element's index, the use ending first | accept (FND-BORROWCK, user decision 2026-11-29): the borrow is taken after the argument is evaluated, so the two never overlap; a use after the borrow is taken still rejects |
+| exclusive borrow ending inside one argument, a later argument borrowing the same owner | accept (FND-BORROWCK): the first borrow is dead when the second is taken |
+| inline `DynArray.pop(a)` while a view of `a` is live | accept (FND-BORROWCK): `pop` takes a copy, and the view keeps seeing the unchanged original |
+| write to a field disjoint from a live borrow, through `&mut` | accept (FND-BORROWCK): loan paths are per field |
 | shared parent and derived view -> last child use -> parent drop -> owner mutation | accept when all checked loans have ended |
 | owner -> exclusive parent -> exclusive child -> access overlapping parent -> use child | reject parent access while child remains live |
 | same sequence, child last use then parent access | accept when the current last-use rules release the child |

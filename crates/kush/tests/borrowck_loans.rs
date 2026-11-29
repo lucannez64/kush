@@ -15,6 +15,7 @@ fn runs(source: &str, expected: i64) {
     assert_eq!(status, expected, "{source}");
 }
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = executable::check(source).expect_err(source);
     assert!(
@@ -229,7 +230,7 @@ fn r3b_a_rebound_view_borrows_its_new_storage() {
             }
             Slice.get(v, 0)
         }",
-        "cannot end the storage of this value while a shared borrow of it is live",
+        "slice view would outlive the lexical scope of its owner",
     );
     // A function returns its rebound view only within its bounds (R4).
     rejects(

@@ -4,6 +4,7 @@
 //! reference evaluator and the native backend with balanced allocations.
 use kush::executable::{MemoryStats, check};
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(
@@ -373,10 +374,6 @@ fn projected_mutable_dispatch_respects_owner_capabilities_and_loans() {
                 "needs a mutable owner",
             ),
             (
-                "let mut pair: (dyn Bump, i64) = (Other { count: 1 }, 9); pair.0.bump(pair.0.look())",
-                "exclusive borrow",
-            ),
-            (
                 "let mut pair: (dyn Bump, i64) = (Other { count: 1 }, 9); pair.0.bump({ pair = (Other { count: 5 }, 1); 0 })",
                 "borrows it",
             ),
@@ -391,6 +388,17 @@ fn projected_mutable_dispatch_respects_owner_capabilities_and_loans() {
         ] {
             rejects(&bump_program(open, main), expected);
         }
+        // Reading the receiver in its own call's argument is accepted since
+        // FND-BORROWCK (user decision 2026-11-29), as with Rust's two-phase
+        // borrows.
+        agrees(
+            &bump_program(
+                open,
+                "let mut pair: (dyn Bump, i64) = (Other { count: 1 }, 9); pair.0.bump(pair.0.look())",
+            ),
+            2,
+            "",
+        );
         rejects(
             &format!(
                 "{BUMP}{}

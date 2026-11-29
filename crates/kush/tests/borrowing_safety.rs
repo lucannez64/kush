@@ -1,6 +1,7 @@
 //! Regressions for the independent borrowing review's three confirmed holes.
 use kush::executable::check;
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(error.message.contains(fragment), "{error:?}");
@@ -93,15 +94,9 @@ fn exclusive_reference_arguments_cannot_alias_but_shared_ones_can() {
             a.x
         }"#;
     for (arguments, diagnostic) in [
-        ("r, r", "while a child view derived from it is live"),
-        (
-            "&mut *r, &mut *r",
-            "while a child view derived from it is live",
-        ),
-        (
-            "&mut p, &mut p",
-            "cannot borrow an owner while an exclusive",
-        ),
+        ("r, r", "one exclusive reference twice"),
+        ("&mut *r, &mut *r", "one exclusive reference twice"),
+        ("&mut p, &mut p", "cannot create an exclusive"),
     ] {
         let source = format!(
             "{prefix} fn main() -> i64 ! {{}} {{
@@ -148,7 +143,7 @@ fn reference_assignment_reserves_its_owner_through_the_right_hand_side() {
             reference.x = { drop(p); 42 };
             0
         }"#,
-        "cannot move or drop an owner or view",
+        "while an exclusive",
     );
 }
 
@@ -191,7 +186,7 @@ fn loop_results_retain_borrowed_records_and_containers() {
             {read}
         }}"
             ),
-            "loop result would outlive",
+            "would outlive",
         );
     }
     rejects(

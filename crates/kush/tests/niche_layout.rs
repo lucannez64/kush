@@ -24,6 +24,7 @@ fn agrees(source: &str, expected: i64) {
         );
     }
 }
+#[track_caller]
 fn rejects(source: &str, expected: &str) {
     let error = check(source).unwrap_err();
     assert!(error.message.contains(expected), "{error:?}");

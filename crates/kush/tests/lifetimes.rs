@@ -172,21 +172,37 @@ fn mutable_views_can_read_their_own_length_in_subview_bounds() {
         31,
         "",
     );
-    rejects(
+    // FND-BORROWCK relaxation (user decision 2026-11-29): the bounds are
+    // evaluated before the child is borrowed, so using the parent in them,
+    // even exclusively, does not overlap the child.
+    agrees(
         r#"fn consume(v: &mut [i64]) -> i64 ! {} { Slice.len(v) }
-        fn main() -> Unit ! {} {
+        fn main() -> i64 ! {} {
             let mut a: [i64; 2] = [1, 2];
             let view = &mut a[..];
             let child = &mut view[0..consume(view)];
-            Slice.len(child);
+            Slice.len(child)
         }"#,
-        "borrowed",
+        2,
+        "",
     );
+    agrees(
+        r#"fn main() -> i64 ! {} {
+            let mut a: [i64; 2] = [1, 2];
+            let view = &mut a[..];
+            let child = &mut view[0..{ Slice.set(view, 0, 9); 1 }];
+            Slice.get(child, 0)
+        }"#,
+        9,
+        "",
+    );
+    // The child itself still suspends the parent.
     rejects(
         r#"fn main() -> Unit ! {} {
             let mut a: [i64; 2] = [1, 2];
             let view = &mut a[..];
-            let child = &mut view[0..{ Slice.set(view, 0, 9); 1 }];
+            let child = &mut view[0..1];
+            Slice.set(view, 0, 9);
             Slice.len(child);
         }"#,
         "child view derived from it",
@@ -739,6 +755,7 @@ fn call_loans_release_after_calls_and_preserve_disjoint_owners() {
     );
 }
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(
@@ -911,7 +928,7 @@ fn mutable_views_are_exclusive_and_shared_upgrades_are_rejected() {
             v = Vec.push(v, 1);
             Slice.len(exclusive);
         }"#,
-        "slice view",
+        "while an exclusive",
     );
     rejects(
         r#"fn main() -> Unit ! {alloc} {
@@ -1070,7 +1087,7 @@ fn borrowed_closures_retain_elided_helper_result_loans() {
             write();
         }
         "#,
-        "borrows it",
+        "while an exclusive",
     );
 }
 
@@ -1835,7 +1852,7 @@ fn mutable_child_views_are_ancestry_checked_not_root_flattened() {
             consume(parent);
             Slice.len(child);
         }"#,
-        "borrowed",
+        "child view derived from it is live",
     );
     rejects(
         r#"fn main() -> Unit ! {alloc} {
@@ -1846,7 +1863,7 @@ fn mutable_child_views_are_ancestry_checked_not_root_flattened() {
             drop(v);
             Slice.len(child);
         }"#,
-        "move or drop",
+        "while an exclusive",
     );
     // A returned child cannot outlive its owner or a local block.
     rejects(
@@ -1926,17 +1943,20 @@ fn mutable_child_views_are_ancestry_checked_not_root_flattened() {
     );
     // A sub-view reserves its parent while its bounds evaluate, so a nested
     // rival view cannot be derived from the same capability there.
-    rejects(
-        r#"fn main() -> Unit ! {} {
+    // A rival borrow that ends inside the bounds is dead when the child is
+    // taken (FND-BORROWCK, user decision 2026-11-29).
+    agrees(
+        r#"fn main() -> i64 ! {} {
             let mut a: [i64; 3] = [1, 2, 3];
             let parent = &mut a[..];
             let child = &mut parent[0..{
                 let rival = &mut parent[0..1];
                 Slice.len(rival)
             }];
-            Slice.len(child);
+            Slice.len(child)
         }"#,
-        "retained by this expression",
+        1,
+        "",
     );
 }
 
@@ -2010,7 +2030,7 @@ fn mutable_borrow_aliases_cannot_launder_through_calls_generics_data_closures_or
             v = Vec.push(v, 2);
             consume(tail_mut(&mut v[..]), { v = Vec.push(v, 3); 0 });
         }"#,
-        "borrows it",
+        "while an exclusive",
     );
     rejects(
         r#"fn main() -> Unit ! {alloc} {
@@ -2019,7 +2039,7 @@ fn mutable_borrow_aliases_cannot_launder_through_calls_generics_data_closures_or
             let parent: &mut [i64] = &mut v[..];
             Slice.set(parent, { v = Vec.push(v, 2); 0 }, 9);
         }"#,
-        "borrows it",
+        "while an exclusive",
     );
 }
 
@@ -2092,7 +2112,7 @@ fn view_locals_can_be_rebound() {
             Slice.set(view, 0, 5);
             b[0]
         }"#,
-        "borrow",
+        "exclusive",
     );
 }
 

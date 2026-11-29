@@ -4,6 +4,7 @@
 //! checked rejections.
 use kush::executable::{MemoryStats, check};
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(
@@ -688,7 +689,7 @@ fn place_reference_hostile_forms_are_rejected() {
             Vec.push(&mut v, 3);
             *r
         }"#,
-        "cannot borrow an owner",
+        "cannot create an exclusive",
     );
     // A field reference cannot escape the function that owns the storage.
     rejects(

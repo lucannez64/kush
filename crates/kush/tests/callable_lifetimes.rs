@@ -4,6 +4,7 @@
 //! calls through a value get the same borrow checks as direct calls.
 use kush::executable::{MemoryStats, check};
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(

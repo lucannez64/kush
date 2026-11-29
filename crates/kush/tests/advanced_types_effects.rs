@@ -22,6 +22,7 @@ fn value(source: &str) -> i64 {
     evaluate(source).0
 }
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(
@@ -2991,15 +2992,19 @@ fn union_partition_follows_declaration_order_not_operand_order() {
 
 #[test]
 fn dynarray_pop_waits_for_live_views() {
-    rejects(
-        r#"
+    // FND-BORROWCK relaxation (user decision 2026-11-29): `pop` takes a copy
+    // of the inline array, so the view still sees the unchanged original.
+    assert_eq!(
+        value(
+            r#"
         fn main() -> i64 ! {} {
             let mut a: DynArray<i64, 4> = [1, 2];
             let v: &[i64] = &a[..];
             let (a, x) = DynArray.pop(a);
             Slice.len(v) + x
-        }"#,
-        "cannot pop from a DynArray while a slice view",
+        }"#
+        ),
+        4
     );
     assert_eq!(
         value(
@@ -4270,7 +4275,7 @@ fn dynamic_array_field_views_through_references_and_temporaries() {
             &r.xs[..]
         }
         fn main() -> i64 ! {} { 0 }"#,
-        "slice view would outlive the lexical scope of its owner",
+        "would dangle",
     );
 }
 
@@ -4446,7 +4451,9 @@ fn review_writes_through_a_reference_parameter_respect_live_derived_borrows() {
         }"#,
         "cannot write through a reference while a view, element reference, or pattern binding derived from it is live",
     );
-    for write in ["*h = H { xs: [9], k: 0 };", "h.xs = [9];", "h.k = 7;"] {
+    // Writing a field disjoint from the view (`h.k = 7`) is accepted since
+    // FND-BORROWCK: loan paths are per field.
+    for write in ["*h = H { xs: [9], k: 0 };", "h.xs = [9];"] {
         rejects(
             &format!(
                 r#"
@@ -4617,7 +4624,7 @@ fn review_returned_element_references_keep_their_split_side() {
             let p = bump(r, 0);
             *p + *q
         }"#,
-        "cannot move an owner while it is borrowed",
+        "child view derived from it is live",
     );
 }
 

@@ -17,6 +17,7 @@ fn evaluate(source: &str) -> (i64, MemoryStats) {
     (result, stats)
 }
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(
@@ -574,7 +575,7 @@ fn exclusive_pattern_bindings_suspend_the_array() {
         ),
         (
             "match &mut a { [x, ..] => { let v: &[i64] = &a[..]; *x = Slice.get(v, 0); }, _ => {} };",
-            "while an exclusive '&mut [T]' view of the same owner is live",
+            "while an exclusive '&mut [T]' view of it is live",
         ),
         (
             "match &mut a { [x, ..] => { let v: &mut [i64] = &mut a[..]; Slice.set(v, 0, 3); *x = 1; }, _ => {} };",
@@ -582,7 +583,7 @@ fn exclusive_pattern_bindings_suspend_the_array() {
         ),
         (
             "match &mut a { [x, ..] => { a = DynArray.push(a, 3); *x = 1; }, _ => {} };",
-            "cannot replace an owner while a slice view or reference borrows it",
+            "while an exclusive",
         ),
         (
             "match &mut a { [x, ..] => { let q = eat(a); *x = 1; }, _ => {} };",
@@ -601,7 +602,7 @@ fn exclusive_pattern_bindings_suspend_the_array() {
             "let r: &mut i64 = match &mut a { [x, ..] => x, _ => return 0 };
              match &mut a { [y, ..] => { *y = 3; }, _ => {} };
              *r = 5;",
-            "cannot borrow an owner while an exclusive '&mut [T]' view of it is live",
+            "cannot create an exclusive",
         ),
         (
             "match &mut a { [x, ..rest] => { let y: &mut i64 = &mut rest[0]; Slice.set(rest, 0, 5); *y = 20; }, _ => {} };",
@@ -609,7 +610,7 @@ fn exclusive_pattern_bindings_suspend_the_array() {
         ),
         (
             "match &mut h.xs { [x, y] => { let q = DynArray.get(&h.xs, 0); *x = q; }, _ => {} };",
-            "cannot create a shared place borrow while an exclusive borrow",
+            "cannot borrow an owner while an exclusive",
         ),
         (
             "let r: &mut i64 = { let mut b: DynArray<i64, 4> = [1, 2]; match &mut b { [x, ..] => x, _ => return 0 } };
@@ -626,7 +627,7 @@ fn exclusive_pattern_bindings_suspend_the_array() {
             0
         }
         fn main() -> i64 ! {} { 0 }"#,
-        "cannot use an owner while an exclusive '&mut [T]' view of it is live",
+        "child view derived from it is live",
     );
     rejects(
         r#"

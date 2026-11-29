@@ -4,6 +4,7 @@
 //! and the Cranelift backend; every rejected contract has a focused test.
 use kush::executable::{MemoryStats, check};
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(
@@ -1139,11 +1140,21 @@ fn mutable_dynamic_receivers_require_mutable_places_and_exclude_argument_aliases
         ),
         "mutable object binding",
     );
-    for later in [
-        "object.bump(10); 2",
-        "object = Other {value: 10}; 2",
-        "object.current()",
-    ] {
+    // Reading the receiver in its own call's argument is accepted since
+    // FND-BORROWCK (user decision 2026-11-29), as with Rust's two-phase
+    // borrows: the argument is read before the receiver is borrowed.
+    agrees(
+        &format!(
+            "{definitions}
+            fn main() -> i64 ! {{}} {{
+                let mut object: dyn Bump = Counter {{value: 1}};
+                object.bump(object.current()); object.current()
+            }}"
+        ),
+        2,
+        "",
+    );
+    for later in ["object.bump(10); 2", "object = Other {value: 10}; 2"] {
         rejects(
             &format!(
                 "{definitions}
@@ -1155,7 +1166,9 @@ fn mutable_dynamic_receivers_require_mutable_places_and_exclude_argument_aliases
             "while",
         );
     }
-    rejects(
+    // An exclusive use of the receiver inside its own call's argument ends
+    // before the receiver is used (FND-BORROWCK, user decision 2026-11-29).
+    agrees(
         &format!(
             "{definitions}
             fn main() -> i64 ! {{}} {{
@@ -1165,7 +1178,8 @@ fn mutable_dynamic_receivers_require_mutable_places_and_exclude_argument_aliases
                 object.current()
             }}"
         ),
-        "live",
+        13,
+        "",
     );
     agrees(
         &format!(

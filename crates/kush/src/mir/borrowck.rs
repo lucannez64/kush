@@ -104,6 +104,11 @@ struct Checker<'a> {
     /// The address-capture loans among them: closures may share a scalar
     /// cell, so these never conflict with each other.
     cells: BTreeSet<LoanId>,
+    /// Temporaries moved back into a local (`v = move _t`): a call whose
+    /// result is one replaces that local, for diagnostics.
+    moved_back: BTreeMap<LocalId, LocalId>,
+    /// The loans seen lent to a spawned task so far, for diagnostics.
+    lent_loans: std::cell::RefCell<BTreeSet<LoanId>>,
     /// Temporaries assigned once from a copy of a reference, and the local
     /// each finally copies: using one is an access through that local.
     aliases: BTreeMap<LocalId, LocalId>,
@@ -556,9 +561,29 @@ impl<'a> Checker<'a> {
         // The activated loans, then the loans lent to spawned tasks.
         slot.push(slots);
         slot.push(slots + 1);
+        let moved_back = body
+            .blocks
+            .iter()
+            .flat_map(|data| &data.statements)
+            .filter_map(|statement| {
+                let StatementKind::Assign(place, Rvalue::Use(Operand::Move(source))) =
+                    &statement.kind
+                else {
+                    return None;
+                };
+                (!place.deref
+                    && place.field.is_none()
+                    && !source.deref
+                    && source.field.is_none()
+                    && body.locals[source.local].temporary)
+                    .then_some((source.local, place.local))
+            })
+            .collect();
         Checker {
             captures_at,
             cells,
+            moved_back,
+            lent_loans: Default::default(),
             program,
             body,
             info,
@@ -1077,10 +1102,46 @@ impl<'a> Checker<'a> {
                 used.extend(self.carried(state, function));
             }
             for target in self.written_arguments(args) {
+                // A function stores another argument's own borrow (`&x`, not
+                // what `x` holds) only through a parameter lifetime named in
+                // the written parameter's type; a builtin may store it.
+                let position_of = |local: LocalId| {
+                    args.iter()
+                        .position(|arg| Self::operand_local(arg) == Some(local))
+                };
+                let stores_own = |position: usize| match callee {
+                    Callee::Function(index) => {
+                        let function = &self.program.functions[*index];
+                        let written = position_of(target)
+                            .and_then(|at| function.locals.get(at))
+                            .map(|local| lifetimes_of(self.program, local.ty, None))
+                            .unwrap_or_default();
+                        // Unknown lifetimes in the written type (`Vec<&'a T>`)
+                        // keep the borrow.
+                        written.is_empty()
+                            || function
+                                .parameter_lifetimes
+                                .get(position)
+                                .cloned()
+                                .flatten()
+                                .is_some_and(|name| written.contains(&name))
+                    }
+                    _ => true,
+                };
                 let values = args
                     .iter()
-                    .filter(|arg| Self::operand_local(arg) != Some(target))
-                    .flat_map(|arg| self.carried(state, arg))
+                    .enumerate()
+                    .filter(|(_, arg)| Self::operand_local(arg) != Some(target))
+                    .flat_map(|(position, arg)| {
+                        let mut carried = self.carried(state, arg);
+                        if !stores_own(position)
+                            && let Some(local) = Self::operand_local(arg)
+                            && let Some(own) = self.created_by.get(&local)
+                        {
+                            carried.retain(|loan| !own.contains(loan));
+                        }
+                        carried
+                    })
                     .collect::<BTreeSet<_>>();
                 for referent in self.referents(state, target) {
                     state[referent].extend(values.iter().copied());
@@ -1347,28 +1408,105 @@ impl<'a> Checker<'a> {
             if access == Access::Write || *exclusive {
                 let (position, _) = self.loans[*loan];
                 let kind = if *exclusive { "exclusive" } else { "shared" };
-                let verb = match what {
-                    "reading" => "read",
-                    "moving" => "move",
-                    "writing" => "write to",
-                    "borrowing" => "borrow",
-                    "dropping" => "drop",
-                    _ => "end the storage of",
-                };
                 return Err(Rejection {
                     reason: format!(
                         "{what} _{local} while a {kind} loan of it (created at bb{}[{}]) is live",
                         position.0, position.1
                     ),
-                    message: format!(
-                        "cannot {verb} this value while a {kind} borrow of it is live; use the borrow first, or wait until its last use"
-                    ),
+                    message: self.conflict_message(what, local, steps, *loan, access),
                     span: Span::default(),
                     loan: Some(*loan),
                 });
             }
         }
         Ok(())
+    }
+
+    /// A storage end under a live loan, worded by what still holds it.
+    fn escape(
+        &self,
+        mut rejection: Rejection,
+        state: &State,
+        holders: &BTreeSet<LocalId>,
+    ) -> Rejection {
+        let Some(loan) = rejection.loan else {
+            return rejection;
+        };
+        let holder = holders
+            .iter()
+            .find(|holder| state[**holder].contains(&loan))
+            .map(|holder| &self.body.locals[*holder]);
+        rejection.message = match holder {
+            Some(local) if local.ty.is_view() => {
+                "slice view would outlive the lexical scope of its owner"
+            }
+            Some(local) if matches!(local.ty, Type::Ref(..)) => {
+                "reference escapes the lexical scope of the storage it borrows"
+            }
+            // The block's own value (a temporary) holds it.
+            Some(local) if local.temporary => {
+                "borrowed value would outlive the lexical scope of its owner"
+            }
+            _ if self.lent_loans.borrow().contains(&loan) => {
+                "a spawned task may borrow only storage from outside the scope: this borrow was lent to a spawned task, and its storage ends before the scope joins it"
+            }
+            _ => "borrow escapes the lexical scope of its owner: an outer container was updated with a reference to this block-local value, which would outlive it",
+        }
+        .into();
+        rejection
+    }
+
+    /// A conflict in the words the tree checker used for the same access,
+    /// which tests and `kush reject` examples match on.
+    fn conflict_message(
+        &self,
+        what: &str,
+        local: LocalId,
+        steps: &[PathStep],
+        loan: LoanId,
+        access: Access,
+    ) -> String {
+        let reference = matches!(self.body.locals[local].ty, Type::Ref(..));
+        let lent = if self.lent_loans.borrow().contains(&loan) {
+            " (a view lent to a spawned task stays live until the scope ends)"
+        } else {
+            ""
+        };
+        if self.cells.contains(&loan) {
+            return if what == "writing" {
+                "cannot assign to a scalar location while a closure capturing it is live; call the closure first or move this write after its last use".into()
+            } else {
+                "cannot use a scalar location while a closure that exclusively captures it is live; call the closure first or move this access before its last use".into()
+            };
+        }
+        let through = steps.first() == Some(&PathStep::Deref);
+        match what {
+            "writing" if through => "cannot write through a reference while a view, element reference, or pattern binding derived from it is live; wait until that borrow's last use".into(),
+            "writing" => format!("cannot replace an owner while a slice view or reference borrows it{lent}"),
+            "moving" => format!("cannot move an owner while it is borrowed by this call or a slice view{lent}"),
+            "dropping" => format!("cannot move or drop an owner or view while a slice view derived from it is live{lent}"),
+            "using" | "reading" if reference => format!(
+                "cannot use a slice view while a child view derived from it is live{}; use the child, or wait until its last use",
+                if lent.is_empty() { " (a view lent to a spawned task stays live until the scope ends)" } else { lent }
+            ),
+            "reading" => "cannot read an owner while an exclusive '&mut [T]' view of it is live".into(),
+            "borrowing" if access == Access::Write => {
+                let last = steps.iter().rev().find(|step| **step != PathStep::Deref);
+                match last {
+                    Some(PathStep::Subrange { .. }) => format!(
+                        "cannot create an exclusive '&mut [T]' view while another view of the same owner is live; split siblings require one checked Slice.split_at_mut pair, and independent disjoint ranges are not inferred{lent}"
+                    ),
+                    Some(PathStep::Index(_) | PathStep::ConstIndex(_) | PathStep::Field { .. }) => format!(
+                        "cannot create an exclusive place borrow while an overlapping borrow or view of the same owner is live; use structurally disjoint fields or wait until the previous loan's last use{lent}"
+                    ),
+                    _ => format!(
+                        "cannot create an exclusive '&mut Record' (or '&mut dyn') borrow while another borrow or view of the same owner is live{lent}"
+                    ),
+                }
+            }
+            "borrowing" => format!("cannot borrow an owner while an exclusive '&mut [T]' view of it is live{lent}"),
+            _ => format!("cannot use this value while a borrow of it is live{lent}"),
+        }
     }
 
     fn place_steps(&self, place: &Place) -> Vec<PathStep> {
@@ -1405,10 +1543,12 @@ impl<'a> Checker<'a> {
             .unwrap_or(place.local);
         let mut steps = self.place_steps(place);
         let mut access = access;
+        let mut what = what;
         if steps.is_empty() && matches!(self.body.locals[local].ty, Type::Ref(..)) {
             steps.push(PathStep::Deref);
             if matches!(self.body.locals[local].ty, Type::Ref(RefKind::Exclusive, _)) {
                 access = Access::Write;
+                what = "using";
             }
         }
         self.conflict(live, local, &steps, access, what)
@@ -1429,8 +1569,14 @@ impl<'a> Checker<'a> {
         let entry = self.origins();
         let after = self.liveness();
         let name = &self.body.name;
+        let note_lent = |state: &State| {
+            self.lent_loans
+                .borrow_mut()
+                .extend(state[self.lent()].iter().copied());
+        };
         for (block, data) in self.body.blocks.iter().enumerate() {
             let mut state = entry[block].clone();
+            note_lent(&state);
             let first_span = data
                 .statements
                 .first()
@@ -1449,7 +1595,7 @@ impl<'a> Checker<'a> {
                                 "a borrow of _{} is live across suspension point {}",
                                 path.local, suspension.point
                             ),
-                            "a borrow of a local of this handled body is live across a suspension point; the local moves into the suspended state",
+                            "a borrowed value (slice view, text view, reference, borrowed record, or task handle) cannot stay live across a non-tail 'perform' unless it is a view or reference of storage declared outside the handled body that the resumption neither captures nor lets the handler write; end the borrow before the perform or pass an owned value",
                         );
                         rejection.loan = Some(*loan);
                         return Err(rejection.at(name, first_span));
@@ -1478,6 +1624,7 @@ impl<'a> Checker<'a> {
                     || self.loan_at.contains_key(&(block, index));
                 if !touched {
                     self.transfer_statement((block, index), statement, &mut state);
+                    note_lent(&state);
                     continue;
                 }
                 // A whole-local assignment ends the value it replaces: the
@@ -1498,7 +1645,9 @@ impl<'a> Checker<'a> {
                     let live = self.live_loans(&state, &before);
                     for local in dead {
                         self.conflict(&live, *local, &[], Access::Write, "ending the storage of")
-                            .map_err(|e| e.at(name, statement.span))?;
+                            .map_err(|e| {
+                                self.escape(e, &state, &before).at(name, statement.span)
+                            })?;
                     }
                 }
                 let StatementKind::Assign(place, rvalue) = &statement.kind;
@@ -1581,6 +1730,7 @@ impl<'a> Checker<'a> {
                 };
                 check().map_err(|e| e.at(name, statement.span))?;
                 self.transfer_statement((block, index), statement, &mut state);
+                note_lent(&state);
             }
             let mut holders = after[block][data.statements.len()].clone();
             if let TerminatorKind::Call { destination, .. } = &data.terminator.kind {
@@ -1598,12 +1748,20 @@ impl<'a> Checker<'a> {
                 let live = self.live_loans(&state, &before);
                 for local in dead {
                     self.conflict(&live, *local, &[], Access::Write, "ending the storage of")
-                        .map_err(|e| e.at(name, data.terminator.span))?;
+                        .map_err(|e| {
+                            self.escape(e, &state, &before)
+                                .at(name, data.terminator.span)
+                        })?;
                 }
             }
             let check = || -> Result<(), Rejection> {
                 match &data.terminator.kind {
-                    TerminatorKind::Call { callee, args, .. } => {
+                    TerminatorKind::Call {
+                        callee,
+                        args,
+                        destination,
+                        ..
+                    } => {
                         // The arguments are read together: each is checked
                         // against what the others hold too (`both(&r, r)`
                         // moves `r` while the first argument borrows it).
@@ -1619,7 +1777,17 @@ impl<'a> Checker<'a> {
                                 .collect::<BTreeMap<_, _>>()
                         };
                         for arg in args {
-                            self.operand_access(&without(arg), arg)?;
+                            // `v = Vec.push(v, x)` moves `v` to replace it.
+                            let replaced = matches!(arg, Operand::Move(place)
+                                if !place.deref && place.field.is_none()
+                                    && (place.local == *destination
+                                        || self.moved_back.get(destination) == Some(&place.local)));
+                            self.operand_access(&without(arg), arg).map_err(|mut rejection| {
+                                if replaced && rejection.message.starts_with("cannot move an owner") {
+                                    rejection.message = "cannot replace an owner while a slice view or reference borrows it".into();
+                                }
+                                rejection
+                            })?;
                         }
                         // One exclusive reference passed twice is two
                         // aliasing exclusive borrows (`swap(r, r)`).
@@ -1687,13 +1855,26 @@ impl<'a> Checker<'a> {
                         }
                     }
                     TerminatorKind::Drop { place, .. } if !place.deref => {
-                        self.conflict(
+                        // Worded by why it drops: `drop(x)`, the old value
+                        // of an assignment, or the end of the owner's scope.
+                        let kind = self.info.drop_kinds.get(&block).copied();
+                        let what = match kind {
+                            Some(super::DropKind::Explicit) => "dropping",
+                            Some(super::DropKind::Replace) => "writing",
+                            None => "ending the storage of",
+                        };
+                        let checked = self.conflict(
                             &live,
                             place.local,
                             &self.place_steps(place),
                             Access::Write,
-                            "dropping",
-                        )?;
+                            what,
+                        );
+                        if kind.is_none() {
+                            checked.map_err(|e| self.escape(e, &state, &holders))?;
+                        } else {
+                            checked?;
+                        }
                     }
                     TerminatorKind::Return(value) => {
                         if let Some(loan) = self
@@ -1706,7 +1887,13 @@ impl<'a> Checker<'a> {
                                     "the result borrows local _{}, which does not outlive the call",
                                     self.loans[loan].1.path.local
                                 ),
-                                "the result borrows local storage, which does not outlive the call",
+                                if self.body.result.is_view() {
+                                    "borrowed return would dangle: the returned view borrows a stack local or temporary, which does not outlive the call"
+                                } else if matches!(self.body.result, Type::Ref(..)) {
+                                    "returned reference would dangle: it borrows a stack local, a record value, or another non-reference place, which does not outlive the call"
+                                } else {
+                                    "returned borrowed record would dangle: it borrows a stack local or temporary, which does not outlive the call"
+                                },
                             );
                             rejection.loan = Some(loan);
                             return Err(rejection);
@@ -1919,7 +2106,8 @@ mod tests {
             )
             .run(&program)
         };
-        assert!(test(true).unwrap_err().contains("reading _1"));
+        // Passing the exclusive parent on is a use of it.
+        assert!(test(true).unwrap_err().contains("using _1"));
         // The child's last use releases the parent.
         test(false).unwrap();
     }

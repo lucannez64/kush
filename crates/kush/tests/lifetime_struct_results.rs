@@ -354,7 +354,7 @@ fn a_local_backed_nested_row_argument_cannot_escape() {
             inner(struct { w: struct { view: &local[..] } })
         }
         fn main() -> Unit ! {} {}"#,
-        "outlive the lexical scope",
+        "declared result lifetime",
     );
 }
 
@@ -457,7 +457,7 @@ fn local_storage_behind_a_result_field_annotation_is_rejected() {
             struct { view: &local[..] }
         }
         fn main() -> Unit ! {} {}"#,
-        "outlive the lexical scope",
+        "declared result lifetime",
     );
 }
 
@@ -484,7 +484,7 @@ fn a_block_local_structural_row_cannot_escape() {
             row
         }
         fn main() -> Unit ! {} {}"#,
-        "outlive the lexical scope",
+        "declared result lifetime",
     );
 }
 

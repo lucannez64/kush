@@ -5,6 +5,7 @@
 //! on Linux x86-64, in the Cranelift backend, with balanced allocations.
 use kush::executable::{MemoryStats, check};
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(
@@ -370,8 +371,9 @@ fn proofs_never_cross_a_loop_iteration_through_stored_loans() {
 #[test]
 fn review_an_exclusive_view_is_not_read_inside_its_own_element_index() {
     // Reading the view inside the index of its own element place is
-    // rejected (documented); computing the index first is accepted.
-    rejects(
+    // accepted since FND-BORROWCK (user decision 2026-11-29): the index is
+    // read before the element is borrowed, as with Rust's two-phase borrows.
+    agrees(
         r#"
         fn main() -> i64 ! {} {
             let mut xs: [i64; 4] = [1, 2, 3, 4];
@@ -379,7 +381,8 @@ fn review_an_exclusive_view_is_not_read_inside_its_own_element_index() {
             let p = &mut s[Slice.get(s, 0)];
             *p
         }"#,
-        "cannot use a slice view while a child view derived from it is live",
+        2,
+        "",
     );
     agrees(
         r#"

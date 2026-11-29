@@ -156,7 +156,7 @@ fn an_unlabelled_structural_literal_specializes_a_borrowed_residual_row() {
             keep(struct { n: 1, view: &values[..] })
         }
         fn main() -> Unit ! {} {}"#,
-        "outlive the lexical scope",
+        "declared result lifetime",
     );
 }
 

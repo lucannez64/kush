@@ -582,16 +582,15 @@ fn steps_distinct(left: usize, right: usize, relations: &BTreeSet<(usize, usize)
 }
 /// A container's or record's stored provenance without index-place
 /// identities: see [`FieldBorrow::strip_index_ids`].
-/// FND-REF-CLEANUP: a local loan conflict or escape that the loan-set
-/// checker (`mir::borrowck`) also decides. With `KUSH_OLD_LOANS=soft` it is
-/// not reported, so the suite shows what the loan-set checker misses
-/// without it.
+/// FND-BORROWCK: a local loan conflict or escape that the loan-set checker
+/// (`mir::borrowck`) decides. It is not reported unless `KUSH_OLD_LOANS=on`
+/// asks for the tree checker's verdict, to compare.
 fn local_loan_rule(diagnostic: Diagnostic) -> Result<()> {
-    static SOFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *SOFT.get_or_init(|| std::env::var_os("KUSH_OLD_LOANS").is_some_and(|v| v == "soft")) {
-        Ok(())
-    } else {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("KUSH_OLD_LOANS").is_some_and(|v| v == "on")) {
         Err(diagnostic)
+    } else {
+        Ok(())
     }
 }
 

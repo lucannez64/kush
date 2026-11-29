@@ -336,7 +336,7 @@ fn project<'a, 'b>(a: &'a [i64], b: &'b [i64], n: i64) -> &[i64] ! {} {
 }
 fn main() -> Unit ! {} {}
 "#,
-        "outlive the lexical scope",
+        "declared result lifetime",
     );
 }
 
@@ -431,7 +431,7 @@ fn bad<'a>(a: &'a [i64], n: i64) -> &[i64] ! {} {
 }
 fn main() -> Unit ! {} {}
 "#,
-        "outlive the lexical scope",
+        "declared result lifetime",
     );
 }
 
@@ -469,7 +469,7 @@ fn f<'a>(a: &'a [i64], n: i64) -> &[i64] ! {} {
 }
 fn main() -> Unit ! {} { let a: [i64; 2] = [1, 2]; let _ = f(&a[..], 2); }
 "#,
-        "outlive the lexical scope",
+        "declared result lifetime",
     );
 }
 
@@ -1021,7 +1021,7 @@ fn chase<'a>(a: &'a [i64], n: i64) -> Holder<'a> ! {} {
 }
 fn main() -> Unit ! {} {}
 "#,
-        "outlive the lexical scope",
+        "declared result lifetime",
     );
 }
 

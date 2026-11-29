@@ -5,6 +5,7 @@
 //! evaluator and, on Linux x86-64, in the Cranelift backend.
 use kush::executable::{MemoryStats, check};
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(
@@ -448,7 +449,7 @@ fn nominal_record_reference_escape_and_reborrow_contracts() {
             &local
         }
         fn main() -> Unit ! {} {}"#,
-        "escapes",
+        "would dangle",
     );
     rejects(
         r#"fn leak() -> &Bytes ! {} { Bytes.from("x") }
@@ -511,7 +512,7 @@ fn nominal_record_reference_escape_and_reborrow_contracts() {
             stored
         }
         fn main() -> Unit ! {} {}"#,
-        "escapes",
+        "would dangle",
     );
     rejects(
         r#"struct Point { x: i64, y: i64 }
@@ -522,7 +523,7 @@ fn nominal_record_reference_escape_and_reborrow_contracts() {
             other
         }
         fn main() -> Unit ! {} {}"#,
-        "escapes",
+        "would dangle",
     );
     // Owner references have valid escape contracts too: the caller-owned
     // Box/Vec/Bytes/String stays loaned for the returned reference's use.
@@ -705,7 +706,7 @@ fn slice_element_references_return_through_slice_parameters() {
             &local[0]
         }
         fn main() -> i64 ! {} { 0 }"#,
-        "reference escapes the lexical scope of the storage it borrows",
+        "would dangle",
     );
     // The caller keeps the owner loaned while the returned element is live.
     rejects(
@@ -926,7 +927,7 @@ fn slice_element_references_reject_aliasing_through_the_view_and_owner() {
             Vec.push(&mut v, 4);
             *p
         }"#,
-        "cannot borrow an owner while an exclusive '&mut [T]' view of it is live",
+        "cannot create an exclusive",
     );
     rejects(
         r#"
@@ -959,7 +960,7 @@ fn slice_element_references_reject_aliasing_through_the_view_and_owner() {
             let q = &mut xs[xs[1]];
             *p + *q
         }"#,
-        "cannot read an owner while an exclusive '&mut [T]' view of it is live",
+        "cannot create an exclusive place borrow",
     );
     // A subview and the parent view cannot both reach one element.
     rejects(

@@ -138,6 +138,33 @@ Rules:
 - Borrow conflicts are decided on the function's control-flow graph
   (`mir::borrowck`), so a borrow used after the storage it points to ends
   is rejected where that storage ends.
+- A call's arguments, and a subview's bounds or an element's index, are
+  evaluated before the borrow they feed is taken. They may use its
+  receiver or parent, even exclusively, as long as that use ends first:
+  `&mut s[s.get(0)]`, `&mut view[0..consume(view)]`, `object.bump(object.current())`.
+- Writing a field that a live borrow does not reach is not a conflict,
+  also through a `&mut` reference.
+
+```kush eval
+fn consume(v: &mut [i64]) -> i64 ! {} { Slice.len(v) }
+fn main() -> Unit ! {io} {
+    let mut xs: [i64; 4] = [1, 2, 3, 4];
+    let s: &mut [i64] = &mut xs[..];
+    let p = &mut s[s.get(0)];
+    *p = *p * 10;
+    print_i64(xs[1]);
+
+    let mut a: [i64; 2] = [5, 6];
+    let view = &mut a[..];
+    let child = &mut view[0..consume(view)];
+    print_i64(child.len());
+}
+```
+
+```output
+20
+2
+```
 
 ```kush eval
 fn main() -> Unit ! {io} {
@@ -172,7 +199,7 @@ fn main() -> i64 ! {} {
     }
     v.get(0)
 }
-// error: cannot end the storage of this value while a shared borrow of it is live
+// error: slice view would outlive the lexical scope of its owner
 ```
 
 ```kush eval
@@ -216,7 +243,7 @@ fn main() -> i64 ! {alloc} {
     both(&mut a[..], &mut a[..]);
     0
 }
-// error: cannot create a view while an exclusive view
+// error: cannot create an exclusive '&mut [T]' view while another view
 ```
 
 ## Lifetimes

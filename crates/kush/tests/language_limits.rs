@@ -6,6 +6,7 @@
 
 use kush::executable::check;
 
+#[track_caller]
 fn rejects(source: &str, fragment: &str) {
     let error = check(source).unwrap_err();
     assert!(
@@ -357,7 +358,7 @@ fn closures_capturing_references_stay_scoped() {
                  let b = fn() -> i64 ! {} { r.n = 7; 0 };
                  a() + b() + d.n
              }",
-            "while another view of the same owner is live",
+            "child view derived from it is live",
         ),
         (
             "struct D { n: i64 }
