@@ -144,6 +144,14 @@ turns an owner into a borrow: the head comes from the argument.
 1. **INFER-TERMS**: add `IType`, union-find, the occurs check, literal
    variables and the budget, with unit tests. **Done when** the solver's own
    tests pass.
+   *As built:* `executable/itype.rs`.
+   - `Solver::fresh` and `Solver::literal` make variables, and `unify`
+     unifies two `IType`s.
+   - `has_free` reports whether a type still has a free variable, and
+     `zonk` returns the whole `Type`, defaulting literals.
+   - The solver reaches interned types only through the `Shapes` trait, so
+     its ten unit tests run on a fake.
+   - Every unification and zonk node costs one step of a 100,000-step budget.
 2. **INFER-SHAPES**: the shape pass for literals, constructors, records,
    tuples, arrays and generic calls, wired into `infer_inner` where an
    argument's declared type mentions an unsolved variable. **Done when**

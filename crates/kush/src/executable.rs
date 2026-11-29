@@ -35,6 +35,10 @@ mod impl_patterns;
 mod index_expressions;
 mod instances;
 mod ir;
+// FND-INFER-TERMS: the call-nest solver. Its caller, the shape pass, is
+// FND-INFER-SHAPES; until then only its tests use it.
+#[cfg_attr(not(test), allow(dead_code))]
+mod itype;
 mod keep_checks;
 mod lambdas;
 mod local_lifetimes;
