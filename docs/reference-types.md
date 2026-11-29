@@ -506,8 +506,32 @@ Each still rejects. 11 rejection cases became accepting tests for the
 relaxations. The contract and reference chapter 6 have the new rows and
 rules.
 
-**Left for the third part:** deleting the 34 `local_loan_rule` sites, and
-the ancestry state they alone use, from `ownership.rs`.
+### As built: BORROWCK, third part (the deletion)
+
+The 34 local rules are deleted from `ownership.rs`, and with them
+`KUSH_OLD_LOANS`. So is the ancestry walk they alone used:
+- `check_owner_access`, `capability_suspended`, `has_live_descendant`,
+  `derives_from`, `live_scalar_capture`, `field_access_isolated`,
+  `check_write_through_reference` and the `*_loan_at` helpers;
+- the backward liveness pass over view locals (`loan_liveness`, about 440
+  lines);
+- the disjointness helpers for split labels, field paths and index steps.
+
+`check_view_creation` became `check_view_upgrade`, which keeps only the
+type-level rule that a shared view cannot give an exclusive one.
+`ownership.rs` went from 8537 to about 7400 lines.
+
+What stays in `ownership.rs`:
+- moves, drops and linearity;
+- the lifetime rules that check a returned or stored borrow against a
+  declared lifetime, and the scoped-closure and task capture rules;
+- the provenance they read (`view_sources`, `record_sources`, labels).
+
+FND-REF-POSITIONS and FND-REF-CLEANUP replace those with region slots.
+
+`kush check` on the example projects (dev build, 2026-11-29 evening, a
+loaded machine): kernel about 460 ms without the loan-set checker and 650
+ms with it, tactics 560 and 690 ms.
 
 ## 6. What falls out
 

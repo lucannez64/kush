@@ -11,7 +11,7 @@
 use crate::executable::{Pointee, RefKind};
 use crate::{
     Diagnostic, Span,
-    executable::{Block, Coercion, Executable, Expr, ExprKind, Function, Pattern, Statement, Type},
+    executable::{Block, Coercion, Executable, Expr, ExprKind, Pattern, Statement, Type},
     grades::Grade,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -231,11 +231,6 @@ pub(crate) fn check_generated(program: &mut Executable, from: usize) -> Result<(
                 .unwrap_or_else(|| empty_call.clone())
         })
         .collect::<Vec<_>>();
-    let liveness = program
-        .functions
-        .iter()
-        .map(|function| loan_liveness(function, &program.enums, &program.pointees))
-        .collect::<Vec<_>>();
     let result_grades = program
         .functions
         .iter()
@@ -357,8 +352,6 @@ pub(crate) fn check_generated(program: &mut Executable, from: usize) -> Result<(
             call_lifetime_counter: 0,
             call_origins: BTreeMap::new(),
             call_splits: BTreeMap::new(),
-            live: &liveness[function_index],
-            index_relations: function.index_relations.clone(),
             capture_site: None,
             callee_site: None,
             creating_cell: false,
@@ -501,23 +494,6 @@ struct FieldBorrow {
     path: Vec<usize>,
 }
 impl FieldBorrow {
-    /// Two places under one root are disjoint when some position of their
-    /// paths is provably different: two record fields, two distinct constant
-    /// indices, or two index places whose values the checker's facts proved
-    /// distinct (`relations`). Until a field step differs both paths address
-    /// the same type, so one provable difference at any position separates
-    /// the storage. Everything else (a prefix, an unproved index pair, an
-    /// index whose identity was stripped) conflicts. Paths under different
-    /// roots are never considered disjoint here; ordinary root-intersection
-    /// rules decide those.
-    fn disjoint(&self, other: &Self, relations: &BTreeSet<(usize, usize)>) -> bool {
-        self.root == other.root
-            && self
-                .path
-                .iter()
-                .zip(&other.path)
-                .any(|(left, right)| steps_distinct(*left, *right, relations))
-    }
     /// Forget the index-place identities so no proved relation applies. A
     /// relation is proved for the values of one evaluation of each place; a
     /// loan stored outside a direct reference binding (in a record, a
@@ -550,50 +526,8 @@ fn index_step(id: usize, constant: Option<i64>) -> usize {
         _ => RUNTIME_INDEX_MARK | id,
     }
 }
-/// The checker identity of an index step, if it has one.
-fn index_step_id(step: usize) -> Option<usize> {
-    let id = if step & RUNTIME_INDEX_MARK != 0 {
-        step & !RUNTIME_INDEX_MARK
-    } else if step & INDEX_PATH_MARK != 0 {
-        (step & !INDEX_PATH_MARK) >> 32
-    } else {
-        return None;
-    };
-    (id != 0).then_some(id)
-}
-fn steps_distinct(left: usize, right: usize, relations: &BTreeSet<(usize, usize)>) -> bool {
-    let index = |step: usize| step & (INDEX_PATH_MARK | RUNTIME_INDEX_MARK) != 0;
-    match (index(left), index(right)) {
-        (false, false) => left != right,
-        (true, true) => {
-            let constant = |step: usize| step & RUNTIME_INDEX_MARK == 0;
-            if constant(left) && constant(right) {
-                return left & INDEX_VALUE_MASK != right & INDEX_VALUE_MASK;
-            }
-            match (index_step_id(left), index_step_id(right)) {
-                (Some(a), Some(b)) if a != b => relations.contains(&(a.min(b), a.max(b))),
-                _ => false,
-            }
-        }
-        // A field and an index step never meet at one position of two paths
-        // under one root; treat the impossible case as a conflict.
-        _ => false,
-    }
-}
 /// A container's or record's stored provenance without index-place
 /// identities: see [`FieldBorrow::strip_index_ids`].
-/// FND-BORROWCK: a local loan conflict or escape that the loan-set checker
-/// (`mir::borrowck`) decides. It is not reported unless `KUSH_OLD_LOANS=on`
-/// asks for the tree checker's verdict, to compare.
-fn local_loan_rule(diagnostic: Diagnostic) -> Result<()> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("KUSH_OLD_LOANS").is_some_and(|v| v == "on")) {
-        Err(diagnostic)
-    } else {
-        Ok(())
-    }
-}
-
 /// A write into a container or record reached through a place whose owner
 /// cannot be identified.
 fn untracked_write(span: Span) -> Diagnostic {
@@ -1171,26 +1105,12 @@ impl SplitLabels {
         labels.0.insert(group, left);
         labels
     }
-    /// Two views are provably disjoint only when they descend from opposite
-    /// sides of the same checked split. No other sibling relationship is
-    /// exempted.
-    fn disjoint(&self, other: &Self) -> bool {
-        self.0.iter().any(|(group, left)| {
-            other
-                .0
-                .get(group)
-                .is_some_and(|other_left| other_left != left)
-        })
-    }
 }
 /// One borrowed view retained by the current full expression.
 #[derive(Clone)]
 struct RetainedView {
     origins: BTreeSet<usize>,
-    roots: BTreeSet<usize>,
     mutable: bool,
-    splits: SplitLabels,
-    field: Option<FieldBorrow>,
 }
 struct LoopState {
     pending_linear_start: usize,
@@ -1356,11 +1276,6 @@ struct Checker<'a> {
     /// expression. Derived from the arguments that contribute the result
     /// lifetime, not from an arbitrary alias.
     call_splits: BTreeMap<usize, SplitLabels>,
-    /// Backward liveness of slice-view locals before each expression node.
-    live: &'a BTreeMap<usize, BTreeSet<usize>>,
-    /// Pairs of index-place identities `(low, high)` whose index values the
-    /// type checker's facts proved distinct at the later place.
-    index_relations: BTreeSet<(usize, usize)>,
     /// The one `FnValue` expression allowed to capture borrowed slice views in
     /// its enclosing statement/callee position. Borrowed captures are a scoped,
     /// lexical feature: they cannot be constructed in a value-storing or
@@ -1416,11 +1331,6 @@ impl Checker<'_> {
                 self.functions,
                 self.dyn_linear,
             )
-    }
-    fn live_views_at(&self, ptr: usize) -> &BTreeSet<usize> {
-        static EMPTY: std::sync::LazyLock<BTreeSet<usize>> =
-            std::sync::LazyLock::new(BTreeSet::new);
-        self.live.get(&ptr).unwrap_or(&EMPTY)
     }
     /// Whether `slot` is a view binding rather than owned storage. Parameters
     /// are external roots even though their type is a slice view. A closure
@@ -2391,29 +2301,9 @@ impl Checker<'_> {
             if loan.origins.is_empty() {
                 continue;
             }
-            let roots = self.origins_roots(&loan.origins);
-            for retained in &self.temporary_regions {
-                let overlaps = loan
-                    .origins
-                    .iter()
-                    .any(|slot| retained.origins.contains(slot))
-                    || roots.iter().any(|root| retained.roots.contains(root));
-                if !overlaps || loan.splits.disjoint(&retained.splits) {
-                    continue;
-                }
-                if retained.mutable || loan.mutable {
-                    local_loan_rule(Diagnostic::new(
-                        expr.span,
-                        "conflicting slice arguments: a borrowed record field overlaps another view retained by this expression",
-                    ))?;
-                }
-            }
             self.temporary_regions.push(RetainedView {
                 origins: loan.origins.clone(),
-                roots,
                 mutable: loan.mutable,
-                splits: loan.splits.clone(),
-                field: loan.field.clone(),
             });
             self.loans.extend(loan.origins.iter().copied());
             if loan.mutable {
@@ -2447,13 +2337,9 @@ impl Checker<'_> {
         if loan.origins.is_empty() {
             return;
         }
-        let roots = self.origins_roots(&loan.origins);
         self.temporary_regions.push(RetainedView {
             origins: loan.origins.clone(),
-            roots,
             mutable: loan.mutable,
-            splits: loan.splits,
-            field: loan.field,
         });
         self.loans.extend(loan.origins.iter().copied());
         if loan.mutable {
@@ -3609,75 +3495,6 @@ impl Checker<'_> {
             _ => Ok(()),
         }
     }
-    /// Whether a live view borrows `source` through its capability ancestry.
-    fn derives_from(&self, view: usize, source: usize) -> bool {
-        view != source
-            && self.view_sources[view]
-                .as_ref()
-                .is_some_and(|origins| origins.contains(&source))
-    }
-    /// A live scoped closure captures this scalar storage. Used to give the
-    /// loan conflict a closure-specific diagnostic.
-    fn live_scalar_capture(&self, source: usize, ptr: usize) -> bool {
-        self.live_views_at(ptr).iter().any(|view| {
-            self.available[*view]
-                && self.borrowed_closures.contains_key(view)
-                && self.derives_from(*view, source)
-        })
-    }
-    fn has_live_descendant(&self, source: usize, ptr: usize, mutable_only: bool) -> bool {
-        self.live_views_at(ptr).iter().any(|view| {
-            // A view that is not available here was moved, or is the binding
-            // currently being initialized. Neither is an active capability.
-            self.available[*view]
-                && self.derives_from(*view, source)
-                && (!mutable_only
-                    || self
-                        .borrowed_closures
-                        .get(view)
-                        .map_or(self.view_mut[*view], |capture| {
-                            capture.exclusive_origins.contains(&source)
-                        }))
-        })
-    }
-    /// A write through `*r = ...` or `r.field = ...` replaces storage that
-    /// views, element references, and borrowed-pattern bindings derived from
-    /// `r` may still observe. This also covers reference parameters, whose
-    /// ordinary capability suspension is not tracked as a local view.
-    fn check_write_through_reference(
-        &self,
-        reference: &Expr,
-        ptr: usize,
-        span: Span,
-    ) -> Result<()> {
-        let (ExprKind::Local(slot) | ExprKind::Peek(slot) | ExprKind::Move(slot)) =
-            &through_coerce(reference).kind
-        else {
-            return Ok(());
-        };
-        if self.has_live_descendant(*slot, ptr, false) {
-            local_loan_rule(Diagnostic::new(
-                span,
-                "cannot write through a reference while a view, element reference, or pattern binding derived from it is live; wait until that borrow's last use",
-            )
-            .with_note(self.locals[*slot].span, "reference declared here"))?;
-        }
-        Ok(())
-    }
-    fn temporary_loan_at(&self, source: usize) -> bool {
-        self.temporary_shared.contains(&source) || self.temporary_exclusive.contains(&source)
-    }
-    /// Any live or retained view derived from `source`, regardless of
-    /// mutability. Moving or dropping a value requires this to be false.
-    fn any_loan_at(&self, source: usize, ptr: usize) -> bool {
-        self.temporary_loan_at(source) || self.has_live_descendant(source, ptr, false)
-    }
-    /// An exclusive view derived from `source` is live or retained.
-    fn exclusive_loaned_at(&self, source: usize, ptr: usize) -> bool {
-        self.exclusive_loans.contains(&source)
-            || self.temporary_exclusive.contains(&source)
-            || self.has_live_descendant(source, ptr, true)
-    }
     /// Storage roots behind a slot.
     fn roots_of(&self, slot: usize) -> BTreeSet<usize> {
         if self.is_local_view(slot) {
@@ -3691,106 +3508,6 @@ impl Checker<'_> {
             .iter()
             .flat_map(|slot| self.roots_of(*slot))
             .collect()
-    }
-    /// A view capability is suspended while a live or retained child view
-    /// derived from it could access the same storage. An exclusive parent is
-    /// suspended by any child; a shared parent only by an exclusive child.
-    fn capability_suspended(&self, slot: usize, ptr: usize) -> bool {
-        if self.view_mut[slot] {
-            self.temporary_loan_at(slot) || self.has_live_descendant(slot, ptr, false)
-        } else {
-            self.temporary_exclusive.contains(&slot) || self.has_live_descendant(slot, ptr, true)
-        }
-    }
-    /// Reject direct access through a slot while its capability is suspended,
-    /// or through an owner while an exclusive view of it is live.
-    fn check_owner_access(&self, slot: usize, ptr: usize, span: Span, what: &str) -> Result<()> {
-        if self.locals[slot].ty.is_view()
-            || (slot >= self.parameter_count && self.locals[slot].ty.is_ref())
-        {
-            if self.place_borrow && self.slice_place_root == Some(slot) {
-                // Reaching one element of this view: `check_view_creation`
-                // compares the element place with every live child of the
-                // view, so references to provably distinct elements coexist.
-                return Ok(());
-            }
-            if self.capability_suspended(slot, ptr) {
-                local_loan_rule(Diagnostic::new(
-                    span,
-                    format!(
-                        "cannot {what} a slice view while a child view derived from it is live (a view lent to a spawned task stays live until the scope ends); use the child, or wait until its last use"
-                    ),
-                )
-                .with_note(self.locals[slot].span, "view declared here"))?;
-            }
-        } else if self.exclusive_loaned_at(slot, ptr) {
-            if self.place_borrow {
-                // The enclosing place borrow checks the exact field against
-                // every retained/live child capability afterwards.
-                return Ok(());
-            }
-            if let Some(target) = &self.field_target
-                && target.root == slot
-                && (self.is_carrier_type(self.locals[slot].ty)
-                    || self.locals[slot]
-                        .ty
-                        .layout()
-                        .is_some_and(|id| self.enums[id].record))
-                && self.field_access_isolated(slot, target, ptr)
-            {
-                // Reading the record only to reach a field whose live child
-                // views are all structurally disjoint from that field does not
-                // alias any exclusive field capability.
-                return Ok(());
-            }
-            if crate::executable::is_live_scalar(self.locals[slot].ty)
-                && self.live_scalar_capture(slot, ptr)
-            {
-                return local_loan_rule(Diagnostic::new(
-                    span,
-                    format!(
-                        "cannot {what} a scalar location while a closure that exclusively captures it is live; call the closure first or move this access before its last use"
-                    ),
-                )
-                .with_note(self.locals[slot].span, "captured location declared here"));
-            }
-            return local_loan_rule(
-                Diagnostic::new(
-                    span,
-                    format!(
-                        "cannot {what} an owner while an exclusive '&mut [T]' view of it is live"
-                    ),
-                )
-                .with_note(self.locals[slot].span, "owner declared here"),
-            );
-        }
-        Ok(())
-    }
-    /// No retained loan and every live descendant view of `record` is a
-    /// structurally disjoint field from `target`.
-    fn field_access_isolated(&self, record: usize, target: &FieldBorrow, ptr: usize) -> bool {
-        if self.exclusive_loans.contains(&record) {
-            return false;
-        }
-        // A sibling field borrow retained by the same expression is isolated
-        // only when its structural place is disjoint from this one.
-        for retained in &self.temporary_regions {
-            if (retained.origins.contains(&record) || retained.roots.contains(&record))
-                && !retained
-                    .field
-                    .as_ref()
-                    .is_some_and(|field| field.disjoint(target, &self.index_relations))
-            {
-                return false;
-            }
-        }
-        self.live_views_at(ptr).iter().all(|view| {
-            !self.available[*view]
-                || !self.derives_from(*view, record)
-                || self.view_fields[*view]
-                    .as_ref()
-                    .is_some_and(|field| field.disjoint(target, &self.index_relations))
-        })
     }
     /// Owners behind one loan for a return check. An ancestor record root that
     /// was added only because a field is a borrowed leaf stays loaned for every
@@ -4032,15 +3749,13 @@ impl Checker<'_> {
         self.view_lifetimes[slot] = lifetime;
         self.view_fields[slot] = field;
     }
-    /// Check that a view may be created from `origins` with `mutable`
-    /// mutability, or reject an ancestor/sibling/root conflict.
-    fn check_view_creation(
+    /// Check that an exclusive view is not created from shared storage.
+    /// Conflicts with other live borrows are the loan-set checker's
+    /// (`mir::borrowck`).
+    fn check_view_upgrade(
         &self,
         origins: &BTreeSet<usize>,
         mutable: bool,
-        splits: &SplitLabels,
-        field: Option<&FieldBorrow>,
-        ptr: usize,
         span: Span,
     ) -> Result<()> {
         if origins.is_empty() {
@@ -4069,112 +3784,6 @@ impl Checker<'_> {
                     )
                     .with_note(self.locals[*origin].span, "shared borrow declared here"));
                 }
-            }
-        }
-        let roots = self.origins_roots(origins);
-        // Closures may share a scalar cell; their loans on it never conflict.
-        let cell = self.creating_cell
-            && roots
-                .iter()
-                .all(|root| crate::executable::is_live_scalar(self.locals[*root].ty));
-        for retained in self.temporary_regions.iter().filter(|_| !cell) {
-            let overlaps = origins.iter().any(|slot| retained.origins.contains(slot))
-                || roots.iter().any(|root| retained.roots.contains(root));
-            let fields_disjoint = field
-                .zip(retained.field.as_ref())
-                .is_some_and(|(new, old)| new.disjoint(old, &self.index_relations));
-            if !overlaps || splits.disjoint(&retained.splits) || fields_disjoint {
-                continue;
-            }
-            if retained.mutable {
-                local_loan_rule(Diagnostic::new(
-                    span,
-                    "cannot create a view while an exclusive view retained by this expression (or lent to a spawned task) is live",
-                ))?;
-            }
-            if mutable {
-                local_loan_rule(Diagnostic::new(
-                    span,
-                    "cannot create an exclusive view while a shared view retained by this expression (or lent to a spawned task) is live",
-                ))?;
-            }
-        }
-        if roots.iter().any(|root| self.exclusive_loans.contains(root)) {
-            local_loan_rule(Diagnostic::new(
-                span,
-                if mutable {
-                    "cannot create a mutable slice view while an exclusive '&mut Record' borrow of the same owner is live in this call"
-                } else {
-                    "cannot create a slice view while an exclusive '&mut Record' borrow of the same owner is live in this call"
-                },
-            ))?;
-        }
-        for view in self.live_views_at(ptr) {
-            if !self.available[*view] || (cell && self.borrowed_closures.contains_key(view)) {
-                continue;
-            }
-            if origins.contains(view) {
-                // The immediate parent and its ancestors are the capability
-                // path being narrowed; they are suspended, not aliases.
-                continue;
-            }
-            // A live record or container holds its leaves' loans: a stored
-            // `&mut` element (or a mutable slice field) keeps its owner
-            // exclusively borrowed, and a stored shared leaf excludes a new
-            // exclusive borrow. The holder's own root is only its binding.
-            if let Some(provenance) = &self.record_sources[*view] {
-                for leaf in provenance.leaves.values() {
-                    if leaf.origins.is_empty()
-                        || self.origins_roots(&leaf.origins).is_disjoint(&roots)
-                        || splits.disjoint(&leaf.splits)
-                    {
-                        continue;
-                    }
-                    if mutable || leaf.mutable {
-                        local_loan_rule(Diagnostic::new(
-                            span,
-                            "cannot borrow storage that a live record or container still holds a conflicting reference to; use or drop that value first",
-                        )
-                        .with_note(self.locals[*view].span, "holder declared here"))?;
-                    }
-                }
-            }
-            let view_roots = self.roots_of(*view);
-            if view_roots.is_disjoint(&roots) {
-                continue;
-            }
-            if splits.disjoint(&self.view_splits[*view]) {
-                // The only split exemption: both views descend from opposite
-                // sides of the same checked Slice.split_at_mut group.
-                continue;
-            }
-            if field
-                .zip(self.view_fields[*view].as_ref())
-                .is_some_and(|(new, old)| new.disjoint(old, &self.index_relations))
-            {
-                // Structurally disjoint fields of one local record are
-                // separate loan capabilities. Neither can reach the other's
-                // storage, and the record itself stays suspended for moves.
-                continue;
-            }
-            let exclusive_overlap =
-                self.borrowed_closures
-                    .get(view)
-                    .map_or(self.view_mut[*view], |capture| {
-                        !self
-                            .origins_roots(&capture.exclusive_origins)
-                            .is_disjoint(&roots)
-                    });
-            if mutable || exclusive_overlap {
-                let what = if mutable {
-                    "cannot create an exclusive '&mut [T]' view while another view of the same owner is live; split siblings require one checked Slice.split_at_mut pair, and independent disjoint ranges are not inferred"
-                } else {
-                    "cannot create a shared '&[T]' view while an exclusive '&mut [T]' view of the same owner is live"
-                };
-                local_loan_rule(
-                    Diagnostic::new(span, what)
-                        .with_note(self.locals[*view].span, "conflicting view declared here"),
-                )?;
             }
         }
         Ok(())
@@ -4242,14 +3851,10 @@ impl Checker<'_> {
                         .with_note(self.locals[*origin].span, "shared view declared here"));
                     }
                     for root in self.roots_of(*origin) {
+                        // Local storage is the loan-set checker's.
                         if root >= self.parameter_count
                             || !self.parameter_has_borrow_capability(root)
                         {
-                            local_loan_rule(Diagnostic::new(
-                                span,
-                                "borrowed return would dangle: the returned view borrows a stack local or temporary",
-                            )
-                            .with_note(self.locals[root].span, "borrowed storage declared here"))?;
                             continue;
                         }
                         if mutable && !self.parameter_is_mutable_capability(root)? {
@@ -4260,12 +3865,6 @@ impl Checker<'_> {
                             .with_note(self.locals[root].span, "shared storage declared here"));
                         }
                     }
-                } else {
-                    local_loan_rule(Diagnostic::new(
-                        span,
-                        "borrowed return would dangle: the returned view borrows a stack local or temporary",
-                    )
-                    .with_note(self.locals[*origin].span, "borrowed storage declared here"))?;
                 }
                 continue;
             }
@@ -4292,12 +3891,6 @@ impl Checker<'_> {
                     )
                     .with_note(self.locals[*origin].span, "shared view declared here"));
                 }
-            } else {
-                local_loan_rule(Diagnostic::new(
-                    span,
-                    "borrowed return would dangle: the returned view borrows a stack local or temporary",
-                )
-                .with_note(self.locals[*origin].span, "borrowed storage declared here"))?;
             }
         }
         Ok(())
@@ -4363,14 +3956,10 @@ impl Checker<'_> {
                         .with_note(self.locals[*origin].span, "shared reference declared here"));
                     }
                     for root in self.roots_of(*origin) {
+                        // Local storage is the loan-set checker's.
                         if root >= self.parameter_count
                             || !self.parameter_has_borrow_capability(root)
                         {
-                            local_loan_rule(Diagnostic::new(
-                                span,
-                                "returned reference would dangle: it is reborrowed from a stack local or by-value parameter",
-                            )
-                            .with_note(self.locals[root].span, "borrowed storage declared here"))?;
                             continue;
                         }
                         if mutable && !self.parameter_is_mutable_capability(root)? {
@@ -4381,12 +3970,6 @@ impl Checker<'_> {
                             .with_note(self.locals[root].span, "shared storage declared here"));
                         }
                     }
-                } else {
-                    local_loan_rule(Diagnostic::new(
-                        span,
-                        "returned reference would dangle: it borrows a stack local, a record value, or another non-reference place",
-                    )
-                    .with_note(self.locals[*origin].span, "borrowed storage declared here"))?;
                 }
                 continue;
             }
@@ -4412,11 +3995,6 @@ impl Checker<'_> {
                             && !self.locals[root].ty.is_slice()
                             && !self.is_carrier_type(self.locals[root].ty))
                     {
-                        local_loan_rule(Diagnostic::new(
-                            span,
-                            "returned reference would dangle: it is reborrowed from a stack local, a by-value parameter, or another non-reference place",
-                        )
-                        .with_note(self.locals[root].span, "borrowed storage declared here"))?;
                         continue;
                     }
                     if !self.parameter_carries_lifetime(root, lifetime, mutable)? {
@@ -4438,11 +4016,6 @@ impl Checker<'_> {
                     && !self.locals[*origin].ty.is_slice()
                     && !self.is_carrier_type(self.locals[*origin].ty))
             {
-                local_loan_rule(Diagnostic::new(
-                    span,
-                    "returned reference would dangle: it borrows a stack local, a record value, or another non-reference place",
-                )
-                .with_note(self.locals[*origin].span, "borrowed storage declared here"))?;
                 continue;
             }
             if !self.parameter_carries_lifetime(*origin, lifetime, mutable)? {
@@ -4663,13 +4236,8 @@ impl Checker<'_> {
             }
             return Ok(());
         }
-        local_loan_rule(
-            Diagnostic::new(
-                span,
-                "returned borrowed record would dangle: it borrows a stack local or temporary",
-            )
-            .with_note(self.locals[origin].span, "borrowed storage declared here"),
-        )
+        // A loan of local storage in the result is the loan-set checker's.
+        Ok(())
     }
     /// Whether the value of `expr` is a direct move of a linear binding,
     /// including through value-position blocks, `if`, and `match`.
@@ -4945,17 +4513,10 @@ impl Checker<'_> {
     }
 
     /// Check one direct local borrow after its storage is available.
-    fn check_local_borrow(
-        &mut self,
-        slot: usize,
-        reference: Type,
-        expr_ptr: usize,
-        span: Span,
-    ) -> Result<()> {
+    fn check_local_borrow(&mut self, slot: usize, reference: Type, span: Span) -> Result<()> {
         if !self.available[slot] {
             return Err(self.use_after_move(slot, span, "cannot borrow a moved owner"));
         }
-        self.check_owner_access(slot, expr_ptr, span, "borrow")?;
         let owner_ty = self.locals[slot].ty;
         let record = owner_ty.layout().is_some_and(|id| self.enums[id].record)
             || matches!(owner_ty, Type::DynObj(_) | Type::Union(_));
@@ -4975,29 +4536,11 @@ impl Checker<'_> {
             );
         if owner {
             if matches!(reference, Type::Ref(RefKind::Exclusive, Pointee::Value(_))) {
-                if self.loans.contains(&slot)
-                    || self.temporary_shared.contains(&slot)
-                    || self.temporary_exclusive.contains(&slot)
-                    || self.any_loan_at(slot, expr_ptr)
-                {
-                    local_loan_rule(Diagnostic::new(
-                        span,
-                        "cannot create an exclusive '&mut Record' (or '&mut dyn') borrow while another borrow or view of the same owner is live",
-                    )
-                    .with_note(self.locals[slot].span, "owner declared here"))?;
-                }
                 self.temporary_exclusive.insert(slot);
                 if record {
                     self.exclusive_loans.insert(slot);
                 }
             } else {
-                if self.exclusive_loaned_at(slot, expr_ptr) {
-                    local_loan_rule(Diagnostic::new(
-                        span,
-                        "cannot create a shared '&Record' (or '&dyn') borrow while an exclusive borrow of the same owner is live",
-                    )
-                    .with_note(self.locals[slot].span, "owner declared here"))?;
-                }
                 self.temporary_shared.insert(slot);
                 if record {
                     self.shared_record_loans.insert(slot);
@@ -5082,14 +4625,8 @@ impl Checker<'_> {
             return Ok(());
         }
         let origins = self.view_origins(expr);
-        let splits = self.split_labels(expr);
         let mutable = expr.ty.is_mut_slice()
             || matches!(expr.ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)));
-        // A borrowed place (`&mut o.x`) covers exactly that field path.
-        let field = match &expr.kind {
-            ExprKind::BorrowPlace(place) => self.place_loan(place).field,
-            _ => self.view_loan(expr).field,
-        };
         // `&mut record` is exclusive over the record and its exclusive leaves,
         // but only shared over the storage behind its shared leaves: through
         // the reference a shared leaf can be read or replaced, never written.
@@ -5120,51 +4657,22 @@ impl Checker<'_> {
                 .copied()
                 .filter(|origin| !shared_sources.contains(origin))
                 .collect::<BTreeSet<_>>();
-            self.retain_region(expr, exclusive_origins, splits.clone(), true, field.clone())?;
+            self.retain_region(exclusive_origins, true)?;
             if shared_sources.is_empty() {
                 return Ok(());
             }
-            return self.retain_region(expr, shared_sources, splits, false, None);
+            return self.retain_region(shared_sources, false);
         }
         if let Some(slot) = receiver {
             self.reborrowed_views.insert(slot);
         }
-        self.retain_region(expr, origins, splits, mutable, field)
+        self.retain_region(origins, mutable)
     }
-    /// Retain one view region for the rest of the enclosing expression, or
-    /// reject an overlap with a region already retained by it.
-    fn retain_region(
-        &mut self,
-        expr: &Expr,
-        origins: BTreeSet<usize>,
-        splits: SplitLabels,
-        mutable: bool,
-        field: Option<FieldBorrow>,
-    ) -> Result<()> {
-        let roots = self.origins_roots(&origins);
-        for retained in &self.temporary_regions {
-            let overlaps = origins.iter().any(|slot| retained.origins.contains(slot))
-                || roots.iter().any(|root| retained.roots.contains(root));
-            let fields_disjoint = field
-                .as_ref()
-                .zip(retained.field.as_ref())
-                .is_some_and(|(new, old)| new.disjoint(old, &self.index_relations));
-            if !overlaps || splits.disjoint(&retained.splits) || fields_disjoint {
-                continue;
-            }
-            if retained.mutable || mutable {
-                local_loan_rule(Diagnostic::new(
-                    expr.span,
-                    "conflicting slice arguments: an exclusive view overlaps another view retained by this expression",
-                ))?;
-            }
-        }
+    /// Retain one view region for the rest of the enclosing expression.
+    fn retain_region(&mut self, origins: BTreeSet<usize>, mutable: bool) -> Result<()> {
         self.temporary_regions.push(RetainedView {
             origins: origins.clone(),
-            roots,
             mutable,
-            splits,
-            field,
         });
         self.loans.extend(origins.iter().copied());
         if mutable {
@@ -5303,76 +4811,8 @@ impl Checker<'_> {
         if let Some(tail) = &mut block.tail {
             self.expr(tail)?;
         }
-        if let Some(tail) = &block.tail
-            && (tail.ty.is_view() || tail.ty.is_ref() || self.is_carrier_type(tail.ty))
-        {
-            let origins = if tail.ty.is_view() || tail.ty.is_ref() {
-                self.view_origins(tail)
-            } else {
-                let provenance = self.record_provenance(tail);
-                provenance
-                    .leaves
-                    .values()
-                    .flat_map(|loan| loan.origins.iter().copied())
-                    .collect()
-            };
-            if let Some(owner) = slots
-                .iter()
-                .find(|slot| origins.contains(slot) && !self.is_local_view(**slot))
-            {
-                local_loan_rule(
-                    Diagnostic::new(
-                        tail.span,
-                        if tail.ty.is_view() {
-                            "slice view would outlive the lexical scope of its owner"
-                        } else if tail.ty.is_ref() {
-                            "reference escapes the lexical scope of the storage it borrows"
-                        } else {
-                            "borrowed record would outlive the lexical scope of its owner"
-                        },
-                    )
-                    .with_note(self.locals[*owner].span, "owner declared here"),
-                )?;
-            }
-        }
-        // A call may have written a borrow of a block-local owner into an
-        // outer container through `&mut`. The outer container now keeps that
-        // owner loaned, so the block cannot end while the container is live.
-        // Views declared inside this same block die with it and are not
-        // escapes.
-        let block_start = block
-            .statements
-            .first()
-            .map(|statement| match statement {
-                Statement::Let(_, expr) | Statement::Expr(expr) => expr.span.start,
-                Statement::Declare(slot) => self.locals[*slot].span.start,
-            })
-            .or_else(|| block.tail.as_ref().map(|tail| tail.span.start))
-            .unwrap_or(0);
-        for slot in &slots {
-            if !self.available[*slot] {
-                continue;
-            }
-            // R3b: an outer view or reference rebound here to block-local
-            // storage escapes only if it is used after the block; the
-            // loan-set checker rejects that where the storage ends.
-            let escapes = self.view_sources.iter().enumerate().any(|(view, sources)| {
-                !slots.contains(&view)
-                    && !matches!(self.locals[view].ty, Type::Ref(..))
-                    && self.locals[view].span.start < block_start
-                    && self.available[view]
-                    && sources
-                        .as_ref()
-                        .is_some_and(|sources| sources.contains(slot))
-            });
-            if escapes {
-                local_loan_rule(Diagnostic::new(
-                    block_span(block),
-                    "borrow escapes the lexical scope of its owner: an outer container was updated with a reference to this block-local value",
-                )
-                .with_note(self.locals[*slot].span, "owner declared here"))?;
-            }
-        }
+        // Escapes of block-local storage are the loan-set checker's
+        // (`mir::borrowck`): a loan live where its storage ends.
         if block.ty != Type::Never {
             self.exit_check(
                 slots.iter().copied(),
@@ -5389,18 +4829,6 @@ impl Checker<'_> {
             || self.is_carrier_type(block.ty);
         if !borrowing_value {
             self.loans = entry_loans;
-        } else {
-            for slot in &slots {
-                if self.loans.contains(slot) && !self.is_local_view(*slot) {
-                    local_loan_rule(
-                        Diagnostic::new(
-                            block_span(block),
-                            "borrow escapes the lexical scope of its owner",
-                        )
-                        .with_note(self.locals[*slot].span, "owner declared here"),
-                    )?;
-                }
-            }
         }
         for slot in slots {
             self.available[slot] = false;
@@ -5489,7 +4917,6 @@ impl Checker<'_> {
                         "use of an uninitialized or unavailable reference binding",
                     ));
                 }
-                self.check_owner_access(*slot, expr_ptr, expr.span, "use")?;
             }
             ExprKind::Local(slot) if self.moves(expr.ty) || self.locals[*slot].linear => {
                 let slot = *slot;
@@ -5511,9 +4938,6 @@ impl Checker<'_> {
                 // A builtin slice read/write reborrows an exclusive view for
                 // the call instead of consuming the capability.
                 if self.reborrow && expr.ty.is_mut_slice() {
-                    if !self.reborrowed_views.contains(&slot) {
-                        self.check_owner_access(slot, expr_ptr, expr.span, "use")?;
-                    }
                     return self.hold_view(expr);
                 }
                 if self.guard {
@@ -5521,12 +4945,6 @@ impl Checker<'_> {
                         expr.span,
                         "match guards cannot consume owned or linear bindings; borrow them instead",
                     ));
-                }
-                if self.loans.contains(&slot) || self.any_loan_at(slot, expr_ptr) {
-                    local_loan_rule(Diagnostic::new(
-                        expr.span,
-                        "cannot move an owner while it is borrowed by this call or a slice view",
-                    ))?;
                 }
                 self.available[slot] = false;
                 self.moved_at[slot] = Some(expr.span);
@@ -5540,13 +4958,10 @@ impl Checker<'_> {
                         "cannot read a field of a moved value",
                     ));
                 }
-                self.check_owner_access(*slot, expr_ptr, expr.span, "read")?;
             }
-            ExprKind::Local(slot) => {
-                // A copyable owner (an inline array) still may not be observed
-                // through its own name while an exclusive view is live.
-                self.check_owner_access(*slot, expr_ptr, expr.span, "read")?;
-            }
+            // Reading a copyable owner while it is borrowed is the loan-set
+            // checker's.
+            ExprKind::Local(_) => {}
             ExprKind::Project(base, _) => {
                 let old_target = std::mem::replace(&mut self.field_target, expr_field.clone());
                 let checked = self.expr(base);
@@ -5560,14 +4975,7 @@ impl Checker<'_> {
                             "an exclusive '&mut [T]' record field cannot be projected directly; destructure the record first, as in 'let Window { view, .. } = window;', or derive a subview with '&mut record.view[..]'",
                         ));
                     }
-                    self.check_view_creation(
-                        &loan.origins,
-                        loan.mutable,
-                        &loan.splits,
-                        loan.field.as_ref(),
-                        expr_ptr,
-                        expr.span,
-                    )?;
+                    self.check_view_upgrade(&loan.origins, loan.mutable, expr.span)?;
                 } else if expr
                     .ty
                     .layout()
@@ -5580,7 +4988,7 @@ impl Checker<'_> {
                 }
             }
             ExprKind::Borrow(slot) => {
-                self.check_local_borrow(*slot, expr.ty, expr_ptr, expr.span)?;
+                self.check_local_borrow(*slot, expr.ty, expr.span)?;
             }
             ExprKind::InitOwner { slot, value } => {
                 // Hidden backing storage is initialized exactly once at this
@@ -5591,7 +4999,7 @@ impl Checker<'_> {
                 // A temporary owner is initialized at the operand position and
                 // then borrowed with the same rules as a direct local.
                 self.establish_local(*slot, value)?;
-                self.check_local_borrow(*slot, expr.ty, expr_ptr, expr.span)?;
+                self.check_local_borrow(*slot, expr.ty, expr.span)?;
             }
             ExprKind::BorrowPlace(place) => {
                 let old_place_borrow = self.place_borrow;
@@ -5630,14 +5038,7 @@ impl Checker<'_> {
                     }
                 }
                 if self
-                    .check_view_creation(
-                        &loan.origins,
-                        mutable,
-                        &loan.splits,
-                        loan.field.as_ref(),
-                        expr_ptr,
-                        expr.span,
-                    )
+                    .check_view_upgrade(&loan.origins, mutable, expr.span)
                     .is_err()
                 {
                     return Err(Diagnostic::new(
@@ -5694,7 +5095,6 @@ impl Checker<'_> {
                         "cannot replace a borrowed place with a linear value whose obligation would be laundered",
                     ));
                 }
-                self.check_write_through_reference(reference, expr_ptr, expr.span)?;
                 self.expr(reference)?;
                 self.expr(value)?;
                 if let Some(referent) = self.referent(reference.ty)
@@ -5894,28 +5294,6 @@ impl Checker<'_> {
                         "linear values cannot be dropped; consume them by matching or passing them on",
                     ));
                 }
-                // R3a: a shared view owns nothing, so dropping it is not an
-                // access; a child derived from it keeps the owner's loan, which
-                // the loan-set checker tracks.
-                let shared_view = |slot: &usize| {
-                    matches!(self.locals[*slot].ty, Type::Ref(RefKind::Shared, _))
-                        && self.is_local_view(*slot)
-                };
-                if let ExprKind::Local(slot) | ExprKind::Peek(slot) | ExprKind::Move(slot) =
-                    &value.kind
-                    && !shared_view(slot)
-                    && (self.shared_record_loans.contains(slot)
-                        || self.exclusive_loans.contains(slot)
-                        || self.any_loan_at(*slot, expr_ptr)
-                        || (self.is_local_view(*slot)
-                            && self.capability_suspended(*slot, expr_ptr)))
-                {
-                    local_loan_rule(Diagnostic::new(
-                        expr.span,
-                        "cannot move or drop an owner or view while a slice view derived from it is live",
-                    )
-                    .with_note(self.locals[*slot].span, "value declared here"))?;
-                }
                 self.expr(value)?
             }
             ExprKind::BoxRead(value) => {
@@ -6085,27 +5463,6 @@ impl Checker<'_> {
             }
             ExprKind::Assign(slot, value) => {
                 let slot = *slot;
-                if self.any_loan_at(slot, expr_ptr) {
-                    if crate::executable::is_live_scalar(self.locals[slot].ty)
-                        && self.live_scalar_capture(slot, expr_ptr)
-                    {
-                        local_loan_rule(Diagnostic::new(
-                            expr.span,
-                            "cannot assign to a scalar location while a closure capturing it is live; call the closure first or move this write after its last use",
-                        )
-                        .with_note(self.locals[slot].span, "captured location declared here"))?;
-                    }
-                    local_loan_rule(Diagnostic::new(
-                        expr.span,
-                        "cannot replace an owner while a slice view or reference borrows it",
-                    ))?;
-                }
-                if self.loans.contains(&slot) {
-                    local_loan_rule(Diagnostic::new(
-                        expr.span,
-                        "cannot replace an owner in a guard or while it is borrowed by a call",
-                    ))?;
-                }
                 if self.moves(self.locals[slot].ty) && self.guard {
                     return Err(Diagnostic::new(
                         expr.span,
@@ -6172,7 +5529,6 @@ impl Checker<'_> {
                         "cannot store an owning or linear value in a record field through a reference; update an owning record value instead",
                     ));
                 }
-                self.check_write_through_reference(reference, expr_ptr, expr.span)?;
                 self.expr(reference)?;
                 self.expr(value)?;
             }
@@ -6535,13 +5891,9 @@ impl Checker<'_> {
                         if origins.is_empty() {
                             continue;
                         }
-                        let roots = self.origins_roots(&origins);
                         self.temporary_regions.push(RetainedView {
                             origins: origins.clone(),
-                            roots,
                             mutable,
-                            splits: info.splits.clone(),
-                            field: None,
                         });
                         self.loans.extend(origins.iter().copied());
                         if mutable {
@@ -6779,18 +6131,8 @@ impl Checker<'_> {
                         )
                         .with_note(self.locals[*root].span, "storage owned by the scope body"));
                     }
-                    for (origins, mutable, splits, mut field) in lent {
-                        let roots = self.origins_roots(&origins);
-                        if let Some(field) = &mut field {
-                            field.strip_index_ids();
-                        }
-                        self.task_regions.push(RetainedView {
-                            origins,
-                            roots,
-                            mutable,
-                            splits,
-                            field,
-                        });
+                    for (origins, mutable, ..) in lent {
+                        self.task_regions.push(RetainedView { origins, mutable });
                     }
                     if let Some(provenance) = info.result_record.clone() {
                         // The child returns a borrowed record. Its leaves point
@@ -6922,14 +6264,8 @@ impl Checker<'_> {
                         // other closures may capture it too (each call reads
                         // and writes it in turn), only its owner is locked out.
                         self.creating_cell = crate::executable::is_live_scalar(capture.ty);
-                        let checked = self.check_view_creation(
-                            &capture_origins,
-                            capture_mut,
-                            &SplitLabels::default(),
-                            None,
-                            expr_ptr,
-                            capture.span,
-                        );
+                        let checked =
+                            self.check_view_upgrade(&capture_origins, capture_mut, capture.span);
                         self.creating_cell = false;
                         checked?;
                         if capture_mut {
@@ -6946,19 +6282,7 @@ impl Checker<'_> {
                                 capture.ty,
                                 Type::Ref(RefKind::Exclusive, Pointee::Value(_))
                             );
-                        let capture_field = if capture.ty.is_ref() {
-                            None
-                        } else {
-                            self.view_loan(capture).field
-                        };
-                        self.check_view_creation(
-                            &capture_origins,
-                            capture_mut,
-                            &labels,
-                            capture_field.as_ref(),
-                            expr_ptr,
-                            capture.span,
-                        )?;
+                        self.check_view_upgrade(&capture_origins, capture_mut, capture.span)?;
                         if capture_mut {
                             exclusive_origins.extend(capture_origins.iter().copied());
                         }
@@ -7115,21 +6439,6 @@ impl Checker<'_> {
                 self.expr(value)?;
             }
             ExprKind::DynArrayPop { array, .. } => {
-                // `pop` returns a shorter array value; while a slice view of
-                // the owner is live the owner must stay unchanged, as for
-                // push, set, and assignment.
-                if let ExprKind::Local(slot) | ExprKind::Move(slot) | ExprKind::Peek(slot) =
-                    &through_coerce(array).kind
-                    && self.any_loan_at(*slot, expr_ptr)
-                {
-                    local_loan_rule(
-                        Diagnostic::new(
-                            expr.span,
-                            "cannot pop from a DynArray while a slice view of it is live",
-                        )
-                        .with_note(self.locals[*slot].span, "owner declared here"),
-                    )?;
-                }
                 self.expr(array)?;
             }
             ExprKind::HandlerPush { handler, body, .. } => {
@@ -7162,13 +6471,9 @@ impl Checker<'_> {
                         if origins.is_empty() {
                             continue;
                         }
-                        let roots = self.origins_roots(&origins);
                         self.temporary_regions.push(RetainedView {
                             origins: origins.clone(),
-                            roots,
                             mutable,
-                            splits: info.splits.clone(),
-                            field: None,
                         });
                         self.loans.extend(origins.iter().copied());
                         if mutable {
@@ -7431,37 +6736,6 @@ impl Checker<'_> {
                     }
                     self.expr(&mut arm.body)?;
                     if arm.body.ty != Type::Never {
-                        if arm.body.ty.is_slice()
-                            || arm.body.ty.is_ref()
-                            || self.is_carrier_type(arm.body.ty)
-                        {
-                            let origins = if arm.body.ty.is_view() || arm.body.ty.is_ref() {
-                                self.view_origins(&arm.body)
-                            } else {
-                                let provenance = self.record_provenance(&arm.body);
-                                provenance
-                                    .leaves
-                                    .values()
-                                    .flat_map(|loan| loan.origins.iter().copied())
-                                    .collect()
-                            };
-                            if let Some(owner) = bindings
-                                .iter()
-                                .find(|slot| origins.contains(slot) && !self.is_local_view(**slot))
-                            {
-                                local_loan_rule(Diagnostic::new(
-                                    arm.body.span,
-                                    if arm.body.ty.is_view() {
-                                        "slice view would outlive the lexical scope of its owner"
-                                    } else if arm.body.ty.is_ref() {
-                                        "reference escapes the lexical scope of the storage it borrows"
-                                    } else {
-                                        "borrowed record would outlive the lexical scope of its owner"
-                                    },
-                                )
-                                .with_note(self.locals[*owner].span, "owner declared here"))?;
-                            }
-                        }
                         self.exit_check(
                             bindings.iter().copied(),
                             arm.body.span,
@@ -7469,12 +6743,6 @@ impl Checker<'_> {
                         )?;
                     }
                     for slot in bindings {
-                        if self.loans.contains(&slot) && !self.is_local_view(slot) {
-                            local_loan_rule(Diagnostic::new(
-                                expr.span,
-                                "borrow escapes a match binding's scope",
-                            ))?;
-                        }
                         self.available[slot] = false;
                     }
                     result_loans.extend(self.loans.iter().copied());
@@ -7534,19 +6802,6 @@ impl Checker<'_> {
                     self.expr(value)?;
                     if self.is_carrier_type(value.ty) {
                         let provenance = self.record_provenance(value);
-                        let bound = &self.loops.last().unwrap().bound;
-                        for loan in provenance.leaves.values() {
-                            if let Some(owner) = loan
-                                .origins
-                                .iter()
-                                .find(|owner| bound.contains(owner) && !self.is_local_view(**owner))
-                            {
-                                local_loan_rule(Diagnostic::new(
-                                    value.span,
-                                    "borrowed loop result would outlive the lexical scope of its owner",
-                                ).with_note(self.locals[*owner].span, "owner declared here"))?;
-                            }
-                        }
                         self.loops
                             .last_mut()
                             .unwrap()
@@ -7670,11 +6925,7 @@ impl Checker<'_> {
                 *cleanup = self.cleanup_list();
             }
             ExprKind::Slice {
-                base,
-                start,
-                end,
-                split,
-                ..
+                base, start, end, ..
             } => {
                 let origins = self.view_origins(base);
                 let mutable = expr.ty.is_mut_slice();
@@ -7685,28 +6936,7 @@ impl Checker<'_> {
                     )
                     .with_note(base.span, "shared view created here"));
                 }
-                let base_splits = self.split_labels(base);
-                let reservation_splits = base_splits.clone();
-                let splits = match split {
-                    Some((group, left)) => base_splits.with(*group, *left),
-                    None => base_splits,
-                };
-                let base_field = match &base.kind {
-                    ExprKind::Local(slot) | ExprKind::Peek(slot) | ExprKind::Move(slot)
-                        if base.ty.is_view() =>
-                    {
-                        self.view_fields[*slot].clone()
-                    }
-                    _ => self.projection_field(base),
-                };
-                self.check_view_creation(
-                    &origins,
-                    mutable,
-                    &splits,
-                    base_field.as_ref(),
-                    expr_ptr,
-                    expr.span,
-                )?;
+                self.check_view_upgrade(&origins, mutable, expr.span)?;
                 let view_base = match &base.kind {
                     ExprKind::Local(slot) if self.locals[*slot].ty.is_view() => Some(*slot),
                     _ => None,
@@ -7728,13 +6958,9 @@ impl Checker<'_> {
                         self.temporary_shared.extend(origins.iter().copied());
                     }
                     self.bound_receivers.insert(slot);
-                    let roots = self.origins_roots(&origins);
                     self.temporary_regions.push(RetainedView {
                         origins: origins.clone(),
-                        roots,
                         mutable,
-                        splits: reservation_splits,
-                        field: base_field,
                     });
                 } else {
                     // A record-field projection is a place used to derive the
@@ -8148,446 +7374,4 @@ pub(crate) fn loop_break_values(block: &Block) -> Vec<&Expr> {
     let mut values = Vec::new();
     walk_block(block, &mut values);
     values
-}
-
-/// Backward liveness of slice-view locals, with fixed points at loops. This
-/// is a checked IR analysis: a textual last occurrence inside a loop does not
-/// end a loan while a later iteration can still use the view.
-fn loan_liveness(
-    function: &Function,
-    enums: &[crate::runtime_types::Enum],
-    pointees: &[Type],
-) -> BTreeMap<usize, BTreeSet<usize>> {
-    let views = function
-        .locals
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, local)| {
-            (local.ty.is_view()
-                || local.ty.is_ref()
-                || matches!(local.ty, Type::Once(_))
-                || local.ty.layout().is_some_and(|id| enums[id].borrowed)
-                || container_carries_borrow(enums, pointees, local.ty))
-            .then_some(slot)
-        })
-        .collect::<BTreeSet<_>>();
-    let mut out = BTreeMap::new();
-    let mut heads = Vec::new();
-    let mut exits = Vec::new();
-    block_live(
-        &function.body,
-        &BTreeSet::new(),
-        &views,
-        &mut heads,
-        &mut exits,
-        &mut out,
-    );
-    out
-}
-type Live = BTreeSet<usize>;
-fn ptr(expr: &Expr) -> usize {
-    expr as *const Expr as usize
-}
-fn add_use(live: &mut Live, slot: usize, views: &BTreeSet<usize>) {
-    if views.contains(&slot) {
-        live.insert(slot);
-    }
-}
-fn block_live(
-    block: &Block,
-    live_after: &Live,
-    views: &BTreeSet<usize>,
-    heads: &mut Vec<Live>,
-    exits: &mut Vec<(Option<usize>, Live)>,
-    out: &mut BTreeMap<usize, Live>,
-) -> Live {
-    let mut live = live_after.clone();
-    if let Some(tail) = &block.tail {
-        live = expr_live(tail, &live, views, heads, exits, out);
-    }
-    for statement in block.statements.iter().rev() {
-        match statement {
-            Statement::Let(slot, expr) => {
-                let mut after = live.clone();
-                add_use(&mut after, *slot, views);
-                live = expr_live(expr, &after, views, heads, exits, out);
-                live.remove(slot);
-            }
-            Statement::Declare(_) => {
-                // The matching InitOwner/BorrowInit expression records the
-                // hidden storage's use at its source position.
-            }
-            Statement::Expr(expr) => {
-                live = expr_live(expr, &live, views, heads, exits, out);
-            }
-        }
-    }
-    live
-}
-fn expr_live(
-    expr: &Expr,
-    live_after: &Live,
-    views: &BTreeSet<usize>,
-    heads: &mut Vec<Live>,
-    exits: &mut Vec<(Option<usize>, Live)>,
-    out: &mut BTreeMap<usize, Live>,
-) -> Live {
-    let mut live = live_after.clone();
-    match &expr.kind {
-        ExprKind::Local(slot)
-        | ExprKind::Peek(slot)
-        | ExprKind::Borrow(slot)
-        | ExprKind::Move(slot) => add_use(&mut live, *slot, views),
-        ExprKind::InitOwner { slot, value: init } | ExprKind::BorrowInit { slot, value: init } => {
-            let mut after = live.clone();
-            after.remove(slot);
-            live = expr_live(init, &after, views, heads, exits, out);
-            add_use(&mut live, *slot, views);
-        }
-        ExprKind::Erased(_) => {}
-        ExprKind::Assign(slot, value) => {
-            let mut after = live.clone();
-            after.remove(slot);
-            live = expr_live(value, &after, views, heads, exits, out);
-            live.remove(slot);
-        }
-        ExprKind::RefAssign(reference, _, value)
-        | ExprKind::DerefWrite(reference, value)
-        | ExprKind::BoxWrite(reference, value) => {
-            live = expr_live(reference, &live, views, heads, exits, out);
-            live = expr_live(value, &live, views, heads, exits, out);
-        }
-        ExprKind::RefRead(reference) => {
-            live = expr_live(reference, &live, views, heads, exits, out);
-        }
-        ExprKind::Unary(_, value)
-        | ExprKind::BoxNew(value)
-        | ExprKind::BoxTake(value)
-        | ExprKind::BoxRead(value)
-        | ExprKind::BoxTryNew { value, .. }
-        | ExprKind::BytesTryWithCapacity {
-            capacity: value, ..
-        }
-        | ExprKind::ArenaBoxRead(value)
-        | ExprKind::ArenaBoxTake(value)
-        | ExprKind::Drop(value)
-        | ExprKind::Return(value)
-        | ExprKind::Project(value, _)
-        | ExprKind::BorrowPlace(value)
-        | ExprKind::Coerce { value, .. } => {
-            live = expr_live(value, live_after, views, heads, exits, out);
-        }
-        ExprKind::PlaceIndex { base, index, .. } => {
-            live = expr_live(base, &live, views, heads, exits, out);
-            live = expr_live(index, &live, views, heads, exits, out);
-        }
-        ExprKind::Try { value, .. } => {
-            // The success path continues; the error path returns. Keep the
-            // continuation live to be conservative about loan lifetimes.
-            live = expr_live(value, live_after, views, heads, exits, out);
-        }
-        ExprKind::BoxReuse { owner, payload }
-        | ExprKind::BoxReuseGrow { owner, payload }
-        | ExprKind::BoxTryReuse { owner, payload, .. }
-        | ExprKind::ArenaAlloc {
-            arena: owner,
-            value: payload,
-        }
-        | ExprKind::ArenaTryAlloc {
-            arena: owner,
-            value: payload,
-            ..
-        } => {
-            live = expr_live(payload, live_after, views, heads, exits, out);
-            live = expr_live(owner, &live, views, heads, exits, out);
-        }
-        ExprKind::ArenaNew => {}
-        ExprKind::ArenaNewWith { strategy } => {
-            live = expr_live(strategy, live_after, views, heads, exits, out);
-        }
-        ExprKind::AllocatorNew {
-            alloc,
-            free,
-            realloc,
-        } => {
-            if let Some(realloc) = realloc {
-                live = expr_live(realloc, live_after, views, heads, exits, out);
-            }
-            live = expr_live(free, &live, views, heads, exits, out);
-            live = expr_live(alloc, &live, views, heads, exits, out);
-        }
-        ExprKind::AllocatorContextNew { value, .. } => {
-            live = expr_live(value, live_after, views, heads, exits, out);
-        }
-        ExprKind::AllocatorContextShare(value) => {
-            live = expr_live(value, live_after, views, heads, exits, out);
-        }
-        ExprKind::AllocBoxNew { allocator, value }
-        | ExprKind::AllocBoxTryNew {
-            allocator, value, ..
-        } => {
-            live = expr_live(value, live_after, views, heads, exits, out);
-            live = expr_live(allocator, &live, views, heads, exits, out);
-        }
-        ExprKind::AllocBoxRead(value) | ExprKind::AllocBoxTake(value) => {
-            live = expr_live(value, live_after, views, heads, exits, out);
-        }
-        ExprKind::AllocVecNew {
-            allocator,
-            capacity,
-            ..
-        } => {
-            if let Some(capacity) = capacity {
-                live = expr_live(capacity, live_after, views, heads, exits, out);
-            }
-            live = expr_live(allocator, &live, views, heads, exits, out);
-        }
-        ExprKind::DynArrayNew { .. } => {}
-        ExprKind::DynArrayPush { array, value, .. } => {
-            live = expr_live(value, live_after, views, heads, exits, out);
-            live = expr_live(array, &live, views, heads, exits, out);
-        }
-        ExprKind::DynArrayFill { length, value, .. } => {
-            live = expr_live(value, live_after, views, heads, exits, out);
-            live = expr_live(length, &live, views, heads, exits, out);
-        }
-        ExprKind::DynArraySet {
-            array,
-            index,
-            value,
-            ..
-        } => {
-            live = expr_live(value, live_after, views, heads, exits, out);
-            live = expr_live(index, &live, views, heads, exits, out);
-            live = expr_live(array, &live, views, heads, exits, out);
-        }
-        ExprKind::DynArrayPop { array, .. } => {
-            live = expr_live(array, live_after, views, heads, exits, out);
-        }
-        ExprKind::HandlerPush { handler, body, .. } => {
-            live = block_live(body, live_after, views, heads, exits, out);
-            live = expr_live(handler, &live, views, heads, exits, out);
-        }
-        ExprKind::Suspendable(suspendable) => {
-            live = block_live(&suspendable.body, live_after, views, heads, exits, out);
-        }
-        ExprKind::Suspend { call, .. } => {
-            live = expr_live(call, live_after, views, heads, exits, out);
-        }
-        ExprKind::Region { body, finish, .. } => {
-            let after = match finish {
-                Some(finish) => expr_live(finish, live_after, views, heads, exits, out),
-                None => live_after.clone(),
-            };
-            live = block_live(body, &after, views, heads, exits, out);
-        }
-        ExprKind::RegionExit { value, .. } | ExprKind::TryExit { value, .. } => {
-            live = expr_live(value, live_after, views, heads, exits, out);
-        }
-        ExprKind::AbortScope {
-            label,
-            body,
-            handler,
-            ..
-        } => {
-            // An abort continues with the handler call, then after the scope.
-            let aborted = expr_live(handler, live_after, views, heads, exits, out);
-            exits.push((Some(*label), aborted));
-            live = block_live(body, live_after, views, heads, exits, out);
-            exits.pop();
-        }
-        ExprKind::AbortPerform { value, .. } => {
-            live = expr_live(value, &Live::new(), views, heads, exits, out);
-        }
-        ExprKind::AbortCall {
-            call,
-            exits: targets,
-            ..
-        } => {
-            let mut after = live_after.clone();
-            for (label, _) in targets {
-                if let Some((_, live)) = exits
-                    .iter()
-                    .rev()
-                    .find(|(target, _)| *target == Some(*label))
-                {
-                    after.extend(live.iter().copied());
-                }
-            }
-            live = expr_live(call, &after, views, heads, exits, out);
-        }
-        ExprKind::AbortExit { label, value, .. } => {
-            let exit = exits
-                .iter()
-                .rev()
-                .find(|(target, _)| *target == Some(*label))
-                .map(|(_, live)| live.clone())
-                .unwrap_or_default();
-            live = expr_live(value, &exit, views, heads, exits, out);
-        }
-        ExprKind::ContinuationScope { body } => {
-            live = block_live(body, live_after, views, heads, exits, out);
-        }
-        ExprKind::DynamicPerform {
-            payload, resume, ..
-        } => {
-            live = expr_live(resume, live_after, views, heads, exits, out);
-            live = expr_live(payload, &live, views, heads, exits, out);
-        }
-        ExprKind::Binary(_, left, right)
-        | ExprKind::BytesAt(left, right)
-        | ExprKind::StructEq { left, right, .. }
-        | ExprKind::DynArrayEqual { left, right, .. } => {
-            live = expr_live(right, live_after, views, heads, exits, out);
-            live = expr_live(left, &live, views, heads, exits, out);
-        }
-        ExprKind::Call(_, arguments) => {
-            for argument in arguments.iter().rev() {
-                live = expr_live(argument, &live, views, heads, exits, out);
-            }
-        }
-        ExprKind::CallIndirect { callee, arguments } => {
-            for argument in arguments.iter().rev() {
-                live = expr_live(argument, &live, views, heads, exits, out);
-            }
-            live = expr_live(callee, &live, views, heads, exits, out);
-        }
-        ExprKind::Construct { fields, .. } => {
-            for field in fields.iter().rev() {
-                live = expr_live(field, &live, views, heads, exits, out);
-            }
-        }
-        ExprKind::VecMap {
-            vector, callbacks, ..
-        } => {
-            for callback in callbacks.iter().rev() {
-                live = expr_live(callback, &live, views, heads, exits, out);
-            }
-            live = expr_live(vector, &live, views, heads, exits, out);
-        }
-        ExprKind::FnValue { captures, .. } => {
-            for capture in captures.iter().rev() {
-                live = expr_live(capture, &live, views, heads, exits, out);
-            }
-        }
-        ExprKind::TaskSpawn { body, .. } | ExprKind::TaskScope { body, .. } => {
-            live = expr_live(body, live_after, views, heads, exits, out);
-        }
-        ExprKind::TaskCancel(reference) => {
-            live = expr_live(reference, live_after, views, heads, exits, out);
-        }
-        ExprKind::Fiber { operands, .. } => {
-            for operand in operands.iter().rev() {
-                live = expr_live(operand, &live, views, heads, exits, out);
-            }
-        }
-        ExprKind::TaskJoin { task, .. } => {
-            live = expr_live(task, live_after, views, heads, exits, out);
-        }
-        ExprKind::TaskYield
-        | ExprKind::TaskCheckCancel
-        | ExprKind::Constant(_)
-        | ExprKind::BytesLiteral(_) => {}
-        ExprKind::Block(block) => {
-            live = block_live(block, live_after, views, heads, exits, out);
-        }
-        ExprKind::If(condition, yes, no) => {
-            let yes_live = block_live(yes, live_after, views, heads, exits, out);
-            let no_live = block_live(no, live_after, views, heads, exits, out);
-            let mut branches = yes_live;
-            branches.extend(no_live);
-            live = expr_live(condition, &branches, views, heads, exits, out);
-        }
-        ExprKind::Match(value, arms) => {
-            let mut all = Live::new();
-            for arm in arms {
-                let mut after = live_after.clone();
-                let mut bindings = BTreeSet::new();
-                pattern_bindings(&arm.pattern, &mut bindings);
-                for slot in bindings {
-                    after.remove(&slot);
-                }
-                let mut arm_live = if arm.body.ty == Type::Never {
-                    Live::new()
-                } else {
-                    expr_live(&arm.body, &after, views, heads, exits, out)
-                };
-                if let Some(guard) = &arm.guard {
-                    arm_live = expr_live(guard, &arm_live, views, heads, exits, out);
-                }
-                all.extend(arm_live);
-            }
-            live = expr_live(value, &all, views, heads, exits, out);
-        }
-        ExprKind::While(condition, body) => {
-            exits.push((None, live_after.clone()));
-            let mut head = live_after.clone();
-            loop {
-                heads.push(head.clone());
-                let before_condition = expr_live(condition, &head, views, heads, exits, out);
-                let before_body = block_live(body, &head, views, heads, exits, out);
-                heads.pop();
-                let mut next = before_condition;
-                next.extend(before_body);
-                if next == head {
-                    break;
-                }
-                head = next;
-            }
-            // Record the final fixed point on every node.
-            heads.push(head.clone());
-            let before_condition = expr_live(condition, &head, views, heads, exits, out);
-            let before_body = block_live(body, &head, views, heads, exits, out);
-            heads.pop();
-            exits.pop();
-            live = before_condition;
-            live.extend(before_body);
-        }
-        ExprKind::Loop(body) => {
-            exits.push((None, live_after.clone()));
-            let mut head = live_after.clone();
-            loop {
-                heads.push(head.clone());
-                let before_body = block_live(body, &head, views, heads, exits, out);
-                heads.pop();
-                let mut next = before_body.clone();
-                next.extend(live_after.iter().copied());
-                if next == head {
-                    break;
-                }
-                head = next;
-            }
-            heads.push(head.clone());
-            let before_body = block_live(body, &head, views, heads, exits, out);
-            heads.pop();
-            exits.pop();
-            live = before_body;
-        }
-        ExprKind::Break(value, _) => {
-            if let Some(value) = value {
-                live = expr_live(value, &Live::new(), views, heads, exits, out);
-            } else {
-                live = Live::new();
-            }
-            if let Some((_, exit)) = exits.iter().rev().find(|(label, _)| label.is_none()) {
-                live.extend(exit.iter().copied());
-            }
-        }
-        ExprKind::Continue(_) => {
-            live = heads.last().cloned().unwrap_or_default();
-        }
-        ExprKind::Slice {
-            base, start, end, ..
-        } => {
-            if let Some(end) = end {
-                live = expr_live(end, &live, views, heads, exits, out);
-            }
-            if let Some(start) = start {
-                live = expr_live(start, &live, views, heads, exits, out);
-            }
-            live = expr_live(base, &live, views, heads, exits, out);
-        }
-    }
-    out.insert(ptr(expr), live.clone());
-    live
 }
