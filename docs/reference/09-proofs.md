@@ -5,18 +5,37 @@ Kush has two proof systems that do not yet talk to each other
 automatically about the running program; the **logical kernel** checks
 explicit proofs about mathematical values. The kernel goes behind the
 arithmetic facts (decided, P-A). A precondition the solver cannot prove may
-be discharged by a kernel lemma ([below](#lemmas)). Planned: `%` in lemmas
-(PROOF-LEMMAS-REM), and the kernel checking the solver's certificates
-(FND-PROOF-TRUST).
+be discharged by a kernel lemma ([below](#lemmas)). Planned: the kernel
+checking the solver's certificates (FND-PROOF-TRUST).
 
 ## Arithmetic facts
 
 A proposition `{ ... }` is a combination (`&&`, `||`, `!`, `!=`) of linear
 integer comparisons over locals, parameters, constants, `Bytes.len(x)` /
-`Slice.len(x)` / `Vec.len(x)`, record field paths and enum tests. An erased
-precondition may also mention the product of two parameters (`x * y`), which
-the solver treats as unknown: only a [lemma](#lemmas) proves it. `/`, `%` and
-floats are outside the fragment.
+`Slice.len(x)` / `Vec.len(x)`, record field paths and enum tests.
+
+- **Remainders:** `x % k` for a constant `k > 0` is a value the solver knows
+  only by its range. `%` is truncated, so the range is `-(k-1) ..= k-1`.
+- **Products:** an erased precondition may mention the product of two
+  parameters (`x * y`), which the solver treats as unknown: only a
+  [lemma](#lemmas) proves it.
+- **Outside the fragment:** `/` and floats.
+
+```kush eval
+fn slot(i: i64, erased p: { 0 <= i && i < 8 }) -> i64 ! {} { i }
+
+fn main() -> Unit ! {io} {
+    let a = 29;
+    let r = a % 8;
+    if r >= 0 {
+        print_i64(slot(r, _));   // r < 8 from the range of a % 8
+    }
+}
+```
+
+```output
+5
+```
 
 ### Erased preconditions
 
@@ -104,8 +123,8 @@ fn main() -> i64 ! {} { root(3, _) }
 ```
 
 A lemma proves the callee's precondition by itself: it does not combine with
-the facts at the call. Bool atoms, `!=`, lengths and `%` cannot be cited for
-yet. A product in a function's own precondition is not a fact its body can
+the facts at the call. A remainder is `rem<x, Integer.Pos<k>>`. Bool atoms,
+`!=` and lengths cannot be cited for yet. A product in a function's own precondition is not a fact its body can
 use.
 
 ### Checks the prover removes

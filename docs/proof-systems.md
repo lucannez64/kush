@@ -69,8 +69,9 @@ conditions, early exits, earlier `ensures` and erased parameters.
 
 | Goal | Result |
 | --- | --- |
-| `a * a >= 0` from `0 <= a <= 100` | "cannot prove": products of variables are outside the fragment |
-| `a % 8 < 8` from `a >= 0` | "cannot prove": `%` and `/` are outside the fragment |
+| `a * a >= 0` from `0 <= a <= 100` | "cannot prove": products of variables are outside the solver; cite `std.integers.sq_nonneg` (PROOF-LEMMAS) |
+| `a % 8 < 8` | proved: `a % k` has the range `-(k-1) ..= k-1` (PROOF-LEMMAS-REM) |
+| `0 <= a % 8` from `a >= 0` | "cannot prove": the solver knows the range of `a % 8`, not its sign; `/` is outside the fragment |
 | `a & 7 < 8` | proved (masks with a constant are special-cased) |
 | anything needing induction, quantifiers, or a lemma about a user function | not expressible |
 | a fact about a `&mut` parameter in `ensures` | rejected |
@@ -202,8 +203,15 @@ facts are proved and where certificates are checked.
      (`refinement_kernel::lemma_statement`, as reference chapter 9 spells
      it).
    - `_` on a product fails with the lemma type to cite.
-   - Still open: `%` needs naturals' division and its bound lemmas in the
-     kernel (PROOF-LEMMAS-REM).
+   - *Remainders* (PROOF-LEMMAS-REM):
+     - `x % k` for a constant `k > 0` is a solver term with its machine
+       range `-(k-1) ..= k-1` (truncated `%`), so `{ a % 8 < 8 }` is proved
+       by `_`.
+     - In kernel statements it is `rem(x, k)`. `std.integers.rem` computes
+       the truncated remainder (a remainder state machine over `Nat`), and
+       its range is a hypothesis of the statement, like an `i64`'s.
+     - Proving that range in the kernel, rather than assuming it, belongs
+       with FND-PROOF-TRUST.
    - A lemma replaces the solver for its obligation: it does not combine with
      the facts at the call.
 3. **One checker**: either translate each Farkas/cut/branch certificate into

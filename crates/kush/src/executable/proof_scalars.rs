@@ -82,6 +82,9 @@ impl Checker<'_, '_> {
                     // The solver has no product term: the atom is dropped,
                     // which only weakens the hypothesis.
                     ParamTerm::Product(..) => return None,
+                    ParamTerm::Rem(i, k) => {
+                        Linear::variable(crate::facts::rem_term(Term::Var(params[*i], 0), *k))
+                    }
                 };
                 expression = expression.add_scaled(&part, *coefficient)?;
             }
@@ -204,6 +207,16 @@ impl Checker<'_, '_> {
                                     )
                                 })?;
                             Linear::variable(Term::Len(slot, self.facts.version(slot)))
+                        }
+                        ParamTerm::Rem(i, k) => {
+                            let base = self.facts.linear(&arguments[*i]);
+                            base.and_then(|base| crate::facts::linear_rem(&base, *k))
+                                .ok_or_else(|| {
+                                    Diagnostic::new(
+                                        arguments[*i].span,
+                                        "this argument appears under '%' in a proof obligation; pass a local or a constant",
+                                    )
+                                })?
                         }
                         ParamTerm::Product(..) => {
                             let wanted = crate::refinement_kernel::lemma_statement(proposition)

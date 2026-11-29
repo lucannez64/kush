@@ -97,3 +97,79 @@ fn a_product_hypothesis_only_weakens_the_body() {
     "#;
     assert_eq!(value(source), 0);
 }
+
+// --- PROOF-LEMMAS-REM: `x % k` for a constant k > 0 -------------------------
+
+const REMAINDERS: &str = r#"
+    fn bounded(x: i64, erased p: { x % 8 < 8 && x % 8 > -8 }) -> i64 ! {} { x % 8 }
+    fn index(i: i64, erased p: { 0 <= i && i < 8 }) -> i64 ! {} { i }
+    fn main() -> i64 ! {} {
+        let a = -13;
+        let r = a % 8;
+        let b = if r >= 0 { index(r, _) } else { 0 - r };
+        bounded(a, _) * 10 + b
+    }
+"#;
+
+#[test]
+fn a_remainder_bound_is_proved_from_context() {
+    // -13 % 8 is -5 (truncated); the branch takes 0 - r = 5.
+    assert_eq!(value(REMAINDERS), -45);
+}
+
+#[test]
+fn a_remainder_has_only_its_range() {
+    rejects(
+        r#"
+        fn tight(x: i64, erased p: { x % 8 < 7 }) -> i64 ! {} { x }
+        fn main() -> i64 ! {} { let a = 13; tight(a, _) }
+    "#,
+        "cannot prove 'x % 8 < 7'",
+    );
+    rejects(
+        r#"
+        fn tight(x: i64, erased p: { x % 8 < 7 }) -> i64 ! {} { x }
+        fn main() -> i64 ! {} { tight(15, _) }
+    "#,
+        "cannot prove",
+    );
+}
+
+#[test]
+fn remainder_statements_check_in_the_kernel() {
+    let program = check(REMAINDERS).unwrap();
+    let certificates = program.certificates();
+    assert!(kush::refinement_kernel::check_statements(certificates).unwrap() >= 2);
+    assert!(
+        certificates
+            .iter()
+            .map(|c| kush::exchange::term_sexp(&c.kernel_statement()).to_string())
+            .any(|s| s.contains("(global rem)")),
+    );
+}
+
+#[test]
+fn std_integers_rem_is_the_truncated_remainder() {
+    let source = r#"
+        use std.integers.Integer;
+        use std.integers.rem;
+        total fn a() -> Eq<Integer, rem<Integer.Pos<13>, Integer.Pos<8>>, Integer.Pos<5>> ! {} {
+            refl::<Integer>(Integer.Pos(5))
+        }
+        total fn b() -> Eq<Integer, rem<Integer.NegSucc<12>, Integer.Pos<8>>, Integer.NegSucc<4>> ! {} {
+            refl::<Integer>(Integer.NegSucc(4))
+        }
+        total fn c() -> Eq<Integer, rem<Integer.Pos<16>, Integer.NegSucc<7>>, Integer.Pos<0>> ! {} {
+            refl::<Integer>(Integer.Pos(0))
+        }
+        fn main() -> i64 ! {} { 0 }
+    "#;
+    assert_eq!(value(source), 0);
+    rejects(
+        &source.replace(
+            "Integer.Pos<5>> ! {} {\n            refl::<Integer>(Integer.Pos(5))",
+            "Integer.Pos<4>> ! {} {\n            refl::<Integer>(Integer.Pos(4))",
+        ),
+        "mismatch",
+    );
+}

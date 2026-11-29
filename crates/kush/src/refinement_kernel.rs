@@ -10,8 +10,10 @@
 //!
 //! over the integers of `std.integers`:
 //!
-//! - one `Integer` per term (a local at a version, a length, a path);
-//! - each term's machine range as two `Le` hypotheses;
+//! - one `Integer` per term (a local at a version, a length, a path), and a
+//!   remainder `x % k` as `rem(x, k)` over its base;
+//! - each term's machine range as two `Le` hypotheses (for a remainder,
+//!   `-(k-1) ..= k-1`);
 //! - a constraint `Σ c·x <= b` as `Le<add(scale(c, x), ..), b>`;
 //! - a disjunctive clause or goal as `Or`, `And`, `True` and `False` data.
 //!
@@ -70,7 +72,12 @@ struct Statement<'a> {
 
 impl Statement<'_> {
     /// The variable of `term` under `depth` enclosing binders.
+    /// The variable of `term`, or for a remainder, `rem(base, k)`.
     fn variable(&self, term: Fact, depth: usize) -> Term {
+        if let Fact::Rem(id) = term {
+            let (base, k) = crate::facts::rem_of(id);
+            return app2("rem", self.variable(base, depth), integer(k));
+        }
         let index = self.terms.binary_search(&term).expect("bound term");
         Term::Var(depth - 1 - index)
     }
@@ -124,7 +131,12 @@ impl Certificate {
 
 /// The kernel statement of one certificate (see the module comment).
 pub(crate) fn statement(certificate: &Certificate) -> Term {
-    let terms = certificate.terms().into_iter().collect::<Vec<_>>();
+    // A remainder is a compound term over its base, not a binder.
+    let terms = certificate
+        .terms()
+        .into_iter()
+        .filter(|term| !matches!(term, Fact::Rem(_)))
+        .collect::<Vec<_>>();
     let mut antecedents = Vec::new();
     for &(term, low, high) in &certificate.ranges {
         // low <= x as -x <= -low, and x <= high.
@@ -207,6 +219,9 @@ pub(crate) fn lemma_statement(
                 ParamTerm::Param(i) => {
                     parameters.insert(i);
                 }
+                ParamTerm::Rem(i, _) => {
+                    parameters.insert(i);
+                }
                 ParamTerm::Product(i, j) => {
                     parameters.insert(i);
                     parameters.insert(j);
@@ -238,6 +253,7 @@ pub(crate) fn lemma_statement(
             let base = match term {
                 ParamTerm::Param(i) => variable(i),
                 ParamTerm::Product(i, j) => written_app("mul", variable(i), variable(j)),
+                ParamTerm::Rem(i, k) => written_app("rem", variable(i), written_integer(k)),
                 ParamTerm::Zero | ParamTerm::Len(_) => continue,
             };
             if coefficient == 0 {

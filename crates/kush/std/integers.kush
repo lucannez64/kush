@@ -165,6 +165,54 @@ pub total fn mul(a: Integer, b: Integer) -> Integer ! {} {
     Data.elim::<Integer>(IntegerToInteger, mul_pos::<b>, mul_neg::<b>, a)
 }
 
+// --- Remainders ---------------------------------------------------------------
+
+pub total fn nat_pred_step(k: Nat, acc: Nat) -> Nat ! {} { k }
+
+/// n - 1 on naturals, 0 for 0.
+pub total fn nat_pred(n: Nat) -> Nat ! {} { Nat.induct(ConstNat, 0, nat_pred_step, n) }
+
+/// A remainder in progress: the remainder r so far and the steps d left
+/// before it wraps to 0.
+pub total enum ModState { State(Nat, Nat) }
+pub type ConstModState<n: Nat> = ModState;
+pub type ModStateToModState<s: ModState> = ModState;
+pub type ModStateToNat<s: ModState> = Nat;
+
+pub total fn mod_advance<r: Nat>(d: Nat, ih: ModState) -> ModState ! {} { State(Nat.succ(r), d) }
+pub total fn mod_step_state<k: Nat>(r: Nat, d: Nat) -> ModState ! {} {
+    Nat.induct(ConstModState, State(0, nat_pred(k)), mod_advance::<r>, d)
+}
+pub total fn mod_step<k: Nat>(i: Nat, s: ModState) -> ModState ! {} {
+    Data.elim::<ModState>(ModStateToModState, mod_step_state::<k>, s)
+}
+pub total fn mod_first(r: Nat, d: Nat) -> Nat ! {} { r }
+
+/// n mod k on naturals, for k > 0 (0 when k is 0).
+pub total fn nat_mod(n: Nat, k: Nat) -> Nat ! {} {
+    Data.elim::<ModState>(
+        ModStateToNat,
+        mod_first,
+        Nat.induct(ConstModState, State(0, nat_pred(k)), mod_step::<k>, n),
+    )
+}
+
+pub total fn rem_pos<k: Nat>(n: Nat) -> Integer ! {} { Pos(nat_mod(n, k)) }
+pub total fn rem_neg<k: Nat>(n: Nat) -> Integer ! {} { neg_nat(nat_mod(Nat.succ(n), k)) }
+pub total fn rem_divisor_pos<a: Integer>(k: Nat) -> Integer ! {} {
+    Data.elim::<Integer>(IntegerToInteger, rem_pos::<k>, rem_neg::<k>, a)
+}
+pub total fn rem_divisor_neg<a: Integer>(m: Nat) -> Integer ! {} {
+    rem_divisor_pos::<a>(Nat.succ(m))
+}
+
+/// a % b, truncated as in executable code: the sign follows a. The
+/// refinement solver knows -(k - 1) <= a % k <= k - 1 for a constant k > 0, a
+/// machine fact its kernel statements carry as a range hypothesis.
+pub total fn rem(a: Integer, b: Integer) -> Integer ! {} {
+    Data.elim::<Integer>(IntegerToInteger, rem_divisor_pos::<a>, rem_divisor_neg::<a>, b)
+}
+
 // --- Lemmas -----------------------------------------------------------------
 
 pub type SquareNonNeg<a: Integer> = Le<Pos<0>, mul<a, a>>;

@@ -26,9 +26,11 @@ pub fn square(x: i64) -> i64 ! {} {
     if x > 1000 || x < 0 - 1000 { return 0; }
     x * x
 }
-// `x % 7` is never 13, so the addition is never reached.
+// `x / 7` is never 0 when `x > 100`, so the addition is never reached. The
+// prover cannot see it: `/` is outside its fragment (it does know the range of
+// `x % 7`, so a remainder would not do).
 pub fn never(x: i64, y: i64) -> i64 ! {} {
-    if x % 7 == 13 { return y + 1; }
+    if x > 100 && x / 7 == 0 { return y + 1; }
     0
 }
 pub fn sum(p: Pair) -> i64 ! {} { p.a + p.b }

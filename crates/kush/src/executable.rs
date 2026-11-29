@@ -4322,7 +4322,7 @@ pub(crate) fn proposition_of(
     let unsupported = |span| {
         Diagnostic::new(
             span,
-            "propositions support linear integer comparisons over earlier integer and Bool parameters, constants, 'x + c', 'c * x', Bytes.len/Vec.len/Slice.len, and Bool atoms 'b' / '!b', joined by '&&'",
+            "propositions support linear integer comparisons over earlier integer and Bool parameters, constants, 'x + c', 'c * x', 'x * y', 'x % k' for a constant k > 0, Bytes.len/Vec.len/Slice.len, and Bool atoms 'b' / '!b', joined by '&&'",
         )
     };
     fn text(e: &ast::Expr) -> String {
@@ -4351,6 +4351,7 @@ pub(crate) fn proposition_of(
                     Kind::Plus => "+",
                     Kind::Minus => "-",
                     Kind::Star => "*",
+                    Kind::Percent => "%",
                     Kind::AmpAmp => "&&",
                     Kind::PipePipe => "||",
                     Kind::Ne => "!=",
@@ -4434,6 +4435,34 @@ pub(crate) fn proposition_of(
                         None
                     }
                     .ok_or_else(|| unsupported(e.span))
+                }
+                // `x % k` for a parameter and a constant `k > 0`
+                // (PROOF-LEMMAS-REM).
+                ast::ExprKind::Binary {
+                    op: Kind::Percent,
+                    left,
+                    right,
+                } => {
+                    let l = go(left, resolution, params, unsupported)?;
+                    let r = go(right, resolution, params, unsupported)?;
+                    if !r.coefficients.is_empty() || r.constant <= 0 {
+                        return Err(unsupported(e.span));
+                    }
+                    if l.coefficients.is_empty() {
+                        return l
+                            .constant
+                            .checked_rem(r.constant)
+                            .map(ParamLinear::constant)
+                            .ok_or_else(|| unsupported(e.span));
+                    }
+                    match l.coefficients.iter().next() {
+                        Some((ParamTerm::Param(index), 1))
+                            if l.coefficients.len() == 1 && l.constant == 0 =>
+                        {
+                            Ok(ParamLinear::variable(ParamTerm::Rem(*index, r.constant), 1))
+                        }
+                        _ => Err(unsupported(e.span)),
+                    }
                 }
                 ast::ExprKind::Call { callee, arguments } if arguments.len() == 1 => {
                     let builtin = resolution.reference(callee.span).is_some_and(|id| {
@@ -4650,6 +4679,7 @@ fn ensures_text(clause: &ast::Ensures) -> String {
                     Kind::Plus => "+",
                     Kind::Minus => "-",
                     Kind::Star => "*",
+                    Kind::Percent => "%",
                     Kind::AmpAmp => "&&",
                     Kind::PipePipe => "||",
                     _ => "?",

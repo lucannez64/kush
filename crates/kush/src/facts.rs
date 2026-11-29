@@ -41,7 +41,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// A symbolic integer-valued term. `Zero` is never stored as a map key; it is
 /// kept as a variant so callers can refer to the constant term explicitly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Term {
     Zero,
     /// An i64 local at a version.
@@ -51,6 +51,63 @@ pub(crate) enum Term {
     /// A scalar reached from a root value through field, tag and payload
     /// steps (ENSURES); the path is interned, see [`path_of`].
     Path(u32),
+    /// `base % k` for a constant `k > 0` (PROOF-LEMMAS-REM), interned, see
+    /// [`rem_of`]. The solver knows only its range, `-(k-1) ..= k-1`.
+    Rem(u32),
+}
+
+type RemTable = std::sync::Mutex<(
+    Vec<(Term, i128)>,
+    std::collections::HashMap<(Term, i128), u32>,
+)>;
+
+fn rem_table() -> &'static RemTable {
+    static TABLE: std::sync::OnceLock<RemTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(Default::default)
+}
+
+/// The term `base % k`, for `k > 0`.
+pub(crate) fn rem_term(base: Term, k: i128) -> Term {
+    let mut table = rem_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(id) = table.1.get(&(base, k)) {
+        return Term::Rem(*id);
+    }
+    let id = u32::try_from(table.0.len()).expect("remainder table overflow");
+    table.0.push((base, k));
+    table.1.insert((base, k), id);
+    Term::Rem(id)
+}
+
+/// The base and divisor of an interned remainder.
+pub(crate) fn rem_of(id: u32) -> (Term, i128) {
+    rem_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .0[id as usize]
+}
+
+/// The machine range of `base % k`.
+pub(crate) fn rem_range(k: i128) -> (i128, i128) {
+    (-(k - 1), k - 1)
+}
+
+/// `value % k` for a linear value: a constant folds, a single term becomes a
+/// [`Term::Rem`], anything else has no linear form.
+pub(crate) fn linear_rem(value: &Linear, k: i128) -> Option<Linear> {
+    if k <= 0 {
+        return None;
+    }
+    if value.coefficients.is_empty() {
+        return Some(Linear::constant(value.constant.checked_rem(k)?));
+    }
+    match value.coefficients.iter().next() {
+        Some((term, 1)) if value.coefficients.len() == 1 && value.constant == 0 => {
+            Some(Linear::variable(rem_term(*term, k)))
+        }
+        _ => None,
+    }
 }
 
 /// The root of a [`Term::Path`]: a local at a version, or the result of one
@@ -196,6 +253,9 @@ pub(crate) enum ParamTerm {
     /// solver cannot use it; an obligation that mentions one is discharged by
     /// a cited kernel lemma.
     Product(usize, usize),
+    /// A parameter modulo a constant `k > 0` (PROOF-LEMMAS-REM): a
+    /// [`Term::Rem`] once specialized.
+    Rem(usize, i128),
 }
 
 /// A linear expression over [`ParamTerm`]s.
@@ -416,6 +476,16 @@ impl Certificate {
             .chain(self.goal_formula.iter().flatten().flatten());
         for constraint in constraints {
             terms.extend(constraint.coefficients.keys().copied());
+        }
+        // A remainder's base is a term of the certificate too.
+        let mut pending = terms.iter().copied().collect::<Vec<_>>();
+        while let Some(term) = pending.pop() {
+            if let Term::Rem(id) = term {
+                let base = rem_of(id).0;
+                if terms.insert(base) {
+                    pending.push(base);
+                }
+            }
         }
         terms.remove(&Term::Zero);
         terms
@@ -1044,6 +1114,7 @@ impl Facts {
                         .or_else(|| wide.contains(&slot).then_some(i64_range))?,
                     Term::Len(..) => (0, i128::from(i64::MAX)),
                     Term::Path(_) => *paths.get(&term)?,
+                    Term::Rem(id) => rem_range(rem_of(id).1),
                     Term::Zero => return None,
                 };
                 Some((term, low, high))
@@ -1116,6 +1187,15 @@ impl Facts {
                 } else {
                     None
                 }
+            }
+            // `x % k` for a constant `k > 0`: a term with a known range
+            // (PROOF-LEMMAS-REM). The checked `%` computes exactly this.
+            ExprKind::Binary(Kind::Percent, l, r) => {
+                let divisor = self.linear(r)?;
+                if !divisor.is_constant() {
+                    return None;
+                }
+                linear_rem(&self.linear(l)?, divisor.constant)
             }
             ExprKind::Call(
                 Target::Bytes(BytesOp::Len)
@@ -1460,6 +1540,7 @@ impl Facts {
                     Some(range) => *range,
                     None => continue,
                 },
+                Term::Rem(id) => rem_range(rem_of(id).1),
                 Term::Zero => continue,
             };
             // -term <= -low, and term <= high when bounded.
@@ -2815,6 +2896,10 @@ pub(crate) fn describe(term: Term, names: &dyn Fn(usize) -> String) -> String {
                 });
             }
             text
+        }
+        Term::Rem(id) => {
+            let (base, k) = rem_of(id);
+            format!("{} % {k}", describe(base, names))
         }
     }
 }
