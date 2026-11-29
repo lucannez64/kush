@@ -1,9 +1,11 @@
 # One reference type with lifetimes in types
 
-Status: **draft, waiting for the user's decisions** (FND-REF-DESIGN). It
-designs [foundations-review.md](foundations-review.md) section 1. The
-implementation nodes FND-REF-TYPE, FND-BORROWCK, FND-REF-POSITIONS and
-FND-REF-CLEANUP start after the decisions in section 9. The acceptance test is
+Status: **accepted** (FND-REF-DESIGN). On 2026-11-29 the user took every
+recommendation in section 9: R1 region slots, R2 loan sets, R3 all three
+relaxations, and R4 the E1 split. It designs
+[foundations-review.md](foundations-review.md) section 1. The implementation
+nodes are FND-REF-TYPE, FND-BORROWCK, FND-REF-POSITIONS and FND-REF-CLEANUP,
+with the steps of section 8. The acceptance test is
 [borrow-model-contract.md](borrow-model-contract.md): section 7 maps each of
 its traces to the new checker.
 
@@ -302,7 +304,7 @@ Each step keeps the whole suite and `check-reference.py --native` green.
 
 Steps 1-2 and 3 are independent. Steps 4-5 need both.
 
-## 9. Decisions for the user
+## 9. Decisions (user, 2026-11-29: every recommended option)
 
 - **R1. Where lifetimes live.**
   - *Recommended:* region slots beside an erased `Type` (section 3). The slot

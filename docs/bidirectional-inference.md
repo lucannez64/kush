@@ -1,8 +1,10 @@
 # Bidirectional inference with unification variables
 
-Status: **draft, waiting for the user's decisions** (FND-INFER-DESIGN). It
-designs [foundations-review.md](foundations-review.md) section 6. The
-implementation node FND-INFER-ARGS starts after the decisions in section 7.
+Status: **accepted** (FND-INFER-DESIGN). On 2026-11-29 the user took every
+recommendation in section 7: I1 a call-nest `IType`, I2 first-use inference
+for `let`, and I3 soft literals. It designs
+[foundations-review.md](foundations-review.md) section 6. The implementation
+node is FND-INFER-ARGS (steps 1-4), plus INFER-LET (step 5).
 FND-INFER-REFS also needs FND-REF-POSITIONS
 ([reference-types.md](reference-types.md)).
 
@@ -166,7 +168,7 @@ Step 1 has no dependencies. Steps 2-4 build on it in order. FND-INFER-ARGS
 is steps 1-4. Steps 1-4 change only the checker, so the evaluator, the MIR and
 both backends see the same checked tree as today.
 
-## 7. Decisions for the user
+## 7. Decisions (user, 2026-11-29: every recommended option)
 
 - **I1. Where the variables live.**
   - *Recommended:* a separate `IType` that lives for one call nest and is
