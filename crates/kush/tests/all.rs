@@ -240,6 +240,8 @@ mod runtime_length_extensions;
 mod rust_export;
 #[path = "scalar_proofs.rs"]
 mod scalar_proofs;
+#[path = "shape_inference.rs"]
+mod shape_inference;
 #[path = "shift_elision.rs"]
 mod shift_elision;
 #[path = "simd_cpu.rs"]

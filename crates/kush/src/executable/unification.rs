@@ -2082,6 +2082,11 @@ impl Checker<'_, '_> {
                 }
             }
         }
+        // FND-INFER-SHAPES: variables that literals, locals and constructors
+        // fix exactly, even when they come after the argument that needs them.
+        if explicit.is_none() {
+            self.shape_arguments(pairs, &type_vars, &mut subst, span);
+        }
         let parameter_grade_exprs = pairs
             .iter()
             .map(|(declared, _)| split_grade(declared).1.cloned())

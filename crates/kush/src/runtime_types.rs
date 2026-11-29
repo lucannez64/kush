@@ -5500,6 +5500,50 @@ impl<'a> Types<'a> {
             .map(|generic| is_const_generic(self.resolution, generic))
             .collect()
     }
+    /// The type binders of a data declaration and the declared field types of
+    /// its variant `tag`, for the shape pre-pass (FND-INFER-SHAPES). `None` for
+    /// a declaration with lifetime or const parameters, or a variant with
+    /// constructor-local binders, named logical fields or result indices.
+    pub fn variant_payload(
+        &self,
+        owner: BindingId,
+        tag: usize,
+    ) -> Option<(Vec<BindingId>, Vec<ast::Type>)> {
+        let definition = self.definitions.get(&owner)?;
+        if !definition.lifetimes.is_empty()
+            || definition.generics.iter().any(|generic| {
+                is_const_generic(self.resolution, generic)
+                    || is_grade_generic(self.resolution, generic)
+                    || is_effect_generic(self.resolution, generic)
+            })
+        {
+            return None;
+        }
+        let binders = definition
+            .generics
+            .iter()
+            .map(|generic| self.resolution.binder(generic.span))
+            .collect::<Option<Vec<_>>>()?;
+        let fields = match &definition.fields {
+            Some(fields) if tag == 0 => fields.iter().map(|field| field.ty.clone()).collect(),
+            Some(_) => return None,
+            None => {
+                let variant = definition.variants.get(tag)?;
+                if !variant.locals.is_empty() || variant.result.is_some() {
+                    return None;
+                }
+                match &variant.payload {
+                    ast::Payload::Unit => Vec::new(),
+                    ast::Payload::Tuple(types) => types.clone(),
+                    ast::Payload::Record(fields) => {
+                        fields.iter().map(|field| field.ty.clone()).collect()
+                    }
+                    ast::Payload::Fields(_) => return None,
+                }
+            }
+        };
+        Some((binders, fields))
+    }
     /// The conventional `TaskExit<T> { Completed(T), Cancelled }` required by
     /// `Task.join`. As with `Result`, only the exact shape is accepted.
     pub fn task_exit(

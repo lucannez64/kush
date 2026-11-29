@@ -152,6 +152,23 @@ turns an owner into a borrow: the head comes from the argument.
    - The solver reaches interned types only through the `Shapes` trait, so
      its ten unit tests run on a fake.
    - Every unification and zonk node costs one step of a 100,000-step budget.
+   *As built (INFER-SHAPES):* `executable/shapes.rs` runs before the argument
+   loop of `infer_inner`, when no `::<..>` is given.
+   - **Shaped arguments:** numeric literals (soft), `true`/`false`, locals,
+     tuples, generic constructors (payloads unified with their declared
+     field types), and non-generic constructors.
+   - **Pattern heads:** `Vec`, `Box`, tuples, and generic data without
+     lifetime or const parameters.
+   - **When a variable is fixed:** only when every argument whose declared
+     type mentions it was shaped and all of them agree exactly. Any
+     unification failure drops the whole pre-pass.
+   - **Accepted programs keep their types:** today such a variable is fixed
+     to the same type, or not at all.
+   - **Not shaped:** a block, call, field or other argument is checked as
+     before, which keeps "cannot infer" where it is the only argument fixing
+     a variable. Section 2's reuse of checked fallbacks is left out.
+     Lifting that limit means checking those arguments in the pre-pass and
+     reusing the result.
 2. **INFER-SHAPES**: the shape pass for literals, constructors, records,
    tuples, arrays and generic calls, wired into `infer_inner` where an
    argument's declared type mentions an unsolved variable. **Done when**

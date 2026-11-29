@@ -15,8 +15,6 @@ pub(crate) enum Head {
     Box,
     /// A tuple of this many items.
     Tuple(usize),
-    /// An inline array of this length.
-    Array(usize),
     /// A record or enum declaration, applied to its type arguments.
     Nominal(BindingId),
 }
@@ -408,7 +406,7 @@ mod tests {
         let mut solver = Solver::default();
         let hole = solver.fresh();
         for (a, b) in [
-            (Head::Array(3), Head::Array(4)),
+            (Head::Tuple(2), Head::Tuple(3)),
             (Head::Nominal(1), Head::Nominal(2)),
         ] {
             assert!(matches!(

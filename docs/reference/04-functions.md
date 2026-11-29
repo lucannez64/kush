@@ -48,8 +48,52 @@ fn main() -> Unit ! {io} {
 2
 ```
 
-Type arguments are inferred from arguments of matching shape; the expected
-result type does not flow into arguments yet (planned: FND-INFER-*).
+Type arguments are inferred from arguments of matching shape and from the
+expected result type. Numeric literals, locals, generic constructors and
+tuples of these are settled together before any argument is checked, so one of
+them may fix a type argument that an earlier one needs. A literal takes the
+type the others give, and is `i64` (or `f64`) only when nothing else fixes
+it:
+
+```kush eval
+enum Opt<T> { Some(T), None }
+
+fn first<T>(o: Opt<T>, d: T) -> T ! {} {
+    match o { Opt.Some(x) => x, Opt.None => d }
+}
+
+fn both<T>(a: T, b: T) -> T ! {} { a }
+
+fn main() -> Unit ! {io} {
+    let x = first(Opt.None, 3);   // T = i64, from the literal
+    let b: u8 = 4;
+    let y = both(3, b);           // T = u8, from b
+    print_i64(x);
+    print_i64(Int.convert(y));
+}
+```
+
+```output
+3
+3
+```
+
+Any other argument (a block, a call, a field) is checked on its own first, as
+before. When it is the only one that could fix a type argument, an earlier
+argument that needs that type argument cannot infer it yet (planned:
+FND-INFER-*):
+
+```kush reject
+enum Opt<T> { Some(T), None }
+fn first<T>(o: Opt<T>, d: T) -> T ! {} {
+    match o { Opt.Some(x) => x, Opt.None => d }
+}
+fn main() -> i64 ! {} {
+    let r = first(Opt.None, { 3 });
+    r
+}
+// error: generic constructor needs an expected enum type
+```
 
 ## Function values
 
