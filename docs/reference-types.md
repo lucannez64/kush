@@ -1,0 +1,342 @@
+# One reference type with lifetimes in types
+
+Status: **draft, waiting for the user's decisions** (FND-REF-DESIGN). It
+designs [foundations-review.md](foundations-review.md) section 1. The
+implementation nodes FND-REF-TYPE, FND-BORROWCK, FND-REF-POSITIONS and
+FND-REF-CLEANUP start after the decisions in section 9. The acceptance test is
+[borrow-model-contract.md](borrow-model-contract.md): section 7 maps each of
+its traces to the new checker.
+
+## 1. Today
+
+There are six reference forms in `Type` (`executable/ir.rs`):
+
+| Variant | Surface | Words |
+| --- | --- | --- |
+| `Ref(p)`, `RefMut(p)` | `&T`, `&mut T` (records, `Box`, `Vec`, `Bytes`, `String`) | 1 |
+| `Slice(e)`, `SliceMut(e)` | `&[E]`, `&mut [E]` | 4 |
+| `Str`, `StrMut` | `&str`, `&mut str` | 4 |
+
+There is also `Annotated(p, label)`, a wrapper that carries an element
+lifetime inside `Box<&T>` and `Vec<&T>`.
+
+A lifetime is a string, and strings are stored in five places:
+
+- `reference_labels`, for container elements;
+- `BorrowSig`, for a signature's parameters, results, record leaves, closure
+  capture results and bounds;
+- `parameter_lifetimes`, on each function;
+- `Enum.lifetimes` and `Enum.field_lifetimes`, on each record instance;
+- `Subst.lifetimes`, while instantiating.
+
+A record's lifetime names are part of its instance key, so `Window<'a>` and
+`Window<'b>` are different enum ids. A generic instance has nowhere to put the
+lifetime of a reference argument. That is why `pick::<&str>(..)` is rejected,
+and why every position that may hold a reference (tuple, enum payload, `Box`,
+generic argument, closure, task) was enabled with its own code, if at all.
+
+`ownership.rs` checks loans on the checked tree. A view records its roots and
+its ancestry (parent, ancestors), and last use comes from a backward liveness
+over slice-view locals only. `recursive_lifetimes.rs`, `local_lifetimes.rs`
+and the label environments of `variance.rs` support it: about 5,000 lines on
+top of the loan code in `ownership.rs`.
+
+## 2. The type
+
+One constructor replaces the six:
+
+```text
+Type::Ref(Borrow, p)      Borrow = Shared | Exclusive
+pointees[p] = a sized type T  |  Elements(e) (the unsized [E])  |  Text (the unsized str)
+```
+
+- `Elements(e)` and `Text` are types only as a reference pointee. They are
+  never the type of a local, field or argument.
+- The representation follows the pointee: `&[E]` and `&str` are the existing
+  four-word descriptor, and every other reference is one word. No runtime
+  layout changes.
+- The surface syntax does not change: `&T`, `&mut T`, `&[E]`, `&mut [E]`,
+  `&str`, `&mut str`, each with an optional `'a`.
+- The rules specific to one pointee stay as rules about that pointee:
+  - `&mut str` writes only through the length-preserving `Str.*` operations;
+  - `Slice.*` takes `&[E]`;
+  - an exclusive reference is affine, whatever it points to.
+- The rest of the checker asks helpers such as `ty.reference()`,
+  `ty.view_element()` and `ty.is_text_view()` instead of matching on
+  variants. Those helpers are the migration path.
+
+The type carries no lifetime. Lifetimes live in region slots (section 3).
+
+## 3. Lifetimes as region slots
+
+Every type has an ordered list of **region slots**. The list is a pure
+function of the type's shape:
+
+```text
+slots(&'r T)        = [r] ++ slots(T)
+slots(N<'l.., T..>) = [l..] ++ slots(T1) ++ ... ++ slots(Tn)     -- records, enums, Vec, Box, Option, Task
+slots((A, B, ..))   = slots(A) ++ slots(B) ++ ..
+slots([E; n])       = slots(E)              slots(Elements(e)) = slots(e)
+slots(union)        = slots of the alternatives, in normalized order
+slots(closure)      = [c]                   -- one capture slot, `+ 'c` (section 6.6)
+slots(fn<'a..>(..)) = []                    -- an arrow binds its own lifetimes
+scalars, owners without type arguments, Text = []
+```
+
+A local, a field and an argument each carry their erased `Type` plus one
+region per slot. A signature is a list of such region-annotated types:
+
+```text
+RType = (Type, [Region])
+Region = Param(i) | Static | Var(i)    -- a declared lifetime, 'static, or a checker variable
+FnSig  = { lifetimes, bounds: [(long, short)], params: [RType], result: RType }
+```
+
+`FnSig` replaces `BorrowSig`, `parameter_lifetimes`, the record-leaf lists
+and `CaptureResultSig`. The position of a borrow inside a value is its slot
+index, so a reference in a tuple, an enum payload, a `Vec` or a generic
+argument needs no code of its own. The per-position rejections, about 460
+diagnostics, become deletable.
+
+**Instance keys are erased.** A record's lifetime parameters are declared on
+its definition, not stored in its instance, so `Window<'a>` and `Window<'b>`
+are one enum id. A generic is instantiated with erased types, and bodies are
+still checked once per erased instance (today's model). In the body of
+`pick<T>` instantiated at `&str`, the slot of `T` is a lifetime parameter of
+that instance. The body may not relate it to anything else, which is the
+generic contract. At the call, substituting `T := &'r str` into the signature
+gives `pick<'t>(x: &'t str) -> &'t str`, and the call site uses that.
+
+**Variance is per slot.** In `&'r T`, `r` is covariant, and the slots of `T`
+are covariant under `&` and invariant under `&mut`. A nominal type takes its
+variance from the finite table that `variance.rs` already computes, extended
+from lifetime parameters to type arguments. Arrow parameters are
+contravariant. This replaces the occurrence-specific label environments.
+
+**Elision is today's rule:** one input borrow names the result. Section 9, R4,
+covers inferred bounds.
+
+## 4. The check MIR
+
+The borrow checker runs on the MIR, not the tree. The MIR that the backends
+consume is built after `suspend::lower` has rewritten handled bodies into
+state machines, so the checker needs its own build. It comes from the checked
+tree before lowering, and differs from the backend MIR as follows:
+
+| Addition | Why |
+| --- | --- |
+| `Rvalue::Ref(Borrow, BorrowPath)`, with `Borrow = Shared, Exclusive, TwoPhase` | each one creates a loan; today `Ref(Place)` has neither kind nor path |
+| `BorrowPath = local, then Field(word range), Deref, Index(operand, distinct-from), ConstIndex(k), Subrange` | overlap tests; `distinct-from` lists the earlier element borrows the checker's facts proved different |
+| `StatementKind::StorageDead(local)` at scope ends | "would outlive the lexical scope of its owner" |
+| `Terminator::Suspend { next }` for a `Suspend` point in a `Suspendable` body | the suspension borrow rule (6.7) |
+| region slots on every local | origins |
+| a region signature on every builtin callee (`Slice.get`, views, `split_at_mut`, `Vec.push`, ...) | so only `Ref` creates loans, and builtins only move them |
+
+A view `&v[i..j]` becomes a `Ref` of `v` followed by the view builtin,
+`view<'a>(&'a Vec<E>, ..) -> &'a [E]`. Staged and generated functions are
+checked as well, wherever `ownership::check_generated` runs today.
+
+## 5. Origins are sets of loans
+
+The model is Polonius's, not NLL's. An origin is the set of loans that a
+region slot may hold. Section 9, R2, compares the two.
+
+**Loans.** Each `Ref(kind, path)` at point P creates a loan `L = (path, kind,
+P)`. Each declared lifetime `'a` of the function has a placeholder loan `ℓa`,
+which stands for the caller's storage.
+
+**Flow.** A forward dataflow computes, at each point, the contents of every
+origin:
+
+- At entry, a parameter slot of lifetime `'a` holds `{ℓa}`.
+- `x = Ref(k, path)` sets `x`'s outer slot to `{L}` plus the loans of the
+  origins that `path` dereferences. This is a reborrow: the child holds its
+  parent's loans.
+- `x = rvalue` or a call: for each slot of `x`, the related argument slots
+  flow into it. The relation comes from the callee's signature (instantiated
+  with fresh variables at the call), or from variance for a plain move or
+  copy. Covariant slots flow forward. Invariant slots are merged into one
+  equivalence class for the whole function, which is conservative and cheap.
+- Assigning a whole local replaces the contents of its slots (strong update).
+  Assigning a field, or writing through a deref, adds to them (weak update).
+
+**Liveness.** A backward liveness over locals covers every local, not only
+slice views. Dropping a value whose type has no unwind cleanup does not use
+its slots, since a reference owns nothing.
+
+**Live loans and their mode.** A loan `L` is live at P when some local live
+at P has a slot holding `L`. Its mode at P is exclusive if some such slot is
+the slot of a `&mut` (or is nested under one), and shared otherwise. An
+exclusive loan held only by shared slots therefore acts as a shared loan. That
+is the user's BORROW-EXCL-VIEW-READ decision, derived rather than special-cased.
+
+**Conflicts.** At each access of a place `p` at P, take the live loans whose
+path overlaps `p`:
+
+| Access | Conflicts with |
+| --- | --- |
+| read, copy, shared `Ref` | live exclusive loans |
+| write, move, `Drop`, replace, exclusive `Ref` | any live loan |
+| `StorageDead(x)` | any live loan rooted at `x` |
+
+Two-phase loans are shared until their activation, the call that uses them.
+
+**Overlap.** Two paths overlap when they share a root and neither has diverged
+from the other:
+
+- fields diverge when their word ranges are disjoint;
+- `ConstIndex(j)` and `ConstIndex(k)` diverge when `j ≠ k`;
+- `Index` diverges only from the paths in its `distinct-from` list;
+- `Subrange` diverges from nothing, so there is still no range algebra.
+
+An access through `*r` touches paths rooted at `*r`, so the loans it can
+conflict with are reborrows of `r`.
+
+**Universal checks.** These are what the caller's storage requires:
+
+- At `Return`, a slot of lifetime `'b` in the result may hold only
+  placeholders `ℓa` with a declared or inferred `'a: 'b`. A local loan in the
+  result is "does not live long enough".
+- A write into a parameter's invariant slot of lifetime `'b`, for example the
+  pointee of `&mut Holder<'b>`, obeys the same rule.
+- Each bound `'a: 'b` that the callee's signature needs must follow from the
+  caller's bounds, or from the loans the caller passed.
+
+## 6. What falls out
+
+1. **Parent and child.** The ancestry walk is not needed. A child holds its
+   parent's loans, and the parent is "suspended" because accessing it
+   conflicts with the child's live loan. It is restored at the child's last
+   use, because the loan then dies.
+2. **Disjoint splits.** No sibling rule is needed. `split_at_mut<'a>(&'a mut
+   [E], i64) -> (&'a mut [E], &'a mut [E])` returns two values holding the
+   same loan. Values never conflict with each other, only accesses with loans.
+   User code cannot produce such a pair: `(x, x)` moves `x` twice, and
+   `(&mut x[..], &mut x[..])` makes two overlapping loans that are live
+   together. Only the trusted builtin can.
+3. **Fields.** Structurally disjoint fields are disjoint word ranges.
+   Element borrows are disjoint where the facts proved the indices distinct.
+4. **Branches and recursion.** A loan set joins at merges, so a branch-selected
+   result holds both A and B. A recursive function is checked against its own
+   signature, so the summary fixed point of `recursive_lifetimes.rs` is not
+   needed, except to infer bounds (R4).
+5. **Arguments held through the call.** An argument is live until the call
+   returns, so `consume(view, { owner = replacement; 0 })` conflicts with no
+   special case.
+6. **Closures.** A closure's capture slot holds the loans of what it captured.
+   The closure keeps them live while it is itself live, and it can escape as
+   far as that slot allows. FND-BORROWCK keeps today's scoped-closure rules,
+   which are in the type checker. FND-CLOSURE-BORROW lifts them on top of this
+   slot.
+7. **Tasks and suspension.** `Task.scope(body)` is a call, so loans in the
+   body's capture slot live through the scope. `spawn` takes a child whose
+   capture slot must outlive the scope's lifetime parameter. A loan of a
+   body-local value fails that universal check, which is today's rule ("only
+   views from outside the scope"). At a `Suspend` point, a live loan rooted at
+   a local of the suspendable body is an error, since that local moves into
+   the state machine. A loan of outer storage is allowed. Task suspension is
+   stackful and needs no rule.
+
+## 7. The contract's traces
+
+| Trace | New checker |
+| --- | --- |
+| owner → two shared borrows → drop first → mutate owner → use second | the second's loan is live at the write: **reject** |
+| shared parent → derived child by assignment → drop parent → use child | a view owns nothing, so dropping it is not an access: **accept**. Today rejects: decision R3a |
+| shared parent and child → child's last use → parent drop → owner write | no live loan: **accept** |
+| exclusive parent → exclusive child → access parent → use child | the parent access conflicts with the child's loan: **reject** |
+| same, child's last use first | the loan is dead: **accept** |
+| exclusive root → two proven-disjoint field or split children → writes; replacing the root while one is live | disjoint paths, or values sharing a loan: **accept**; the replacement conflicts: **reject** |
+| stored `&mut` passed twice to one call | two moves, or two live overlapping reborrows: **reject** |
+| borrowed record → field-reordering coercion → retained leaf → owner replacement | the coercion maps slots by field name, so the loan stays with its leaf: **reject** |
+| borrowed container → clear or replace payload → extracted live leaf | the leaf's slot keeps its own loan: the leaf stays valid, and the owner stays borrowed |
+| branch-selected return, origins A and B | the join holds both: both roots stay borrowed |
+| explicitly long annotation, block-local root | a local loan in a universal slot: **reject** |
+| `w = s.m(&a[..])`, `m<'a>(&'a mut Self, &'a [T]) -> &'a [T]`, then read `s`, then use `w` | only the shared slot of `w` holds the loan, so it acts shared: **accept**; a write, `&mut`, move or replace of `s`: **reject** |
+| temporary owner in a skipped operand | the CFG never reaches its `Ref`: no loan |
+| early exit after a temporary, or a handler or task capture | `Drop` on the exit edges, and the universal checks on captures |
+
+## 8. Steps
+
+Each step keeps the whole suite and `check-reference.py --native` green.
+
+1. **REF-TYPE-CTOR** (FND-REF-TYPE): `Type::Ref(Borrow, p)` with `Elements`
+   and `Text` pointees, plus the helpers. This is behavior-preserving.
+   **Done when** no `Slice`, `SliceMut`, `Str`, `StrMut` or `RefMut` variant
+   remains and the suite is unchanged.
+2. **REF-TYPE-SLOTS** (FND-REF-TYPE): compute region slots and `FnSig` beside
+   the old tables. Under `KUSH_CHECK_SLOTS=1`, assert that they state the same
+   relations as `BorrowSig`, `parameter_lifetimes` and `field_lifetimes`.
+   **Done when** the suite passes with the check on.
+3. **BORROWCK-MIR** (FND-BORROWCK): the check MIR of section 4, built before
+   `suspend::lower`, and dumped by `kush mir --check FILE`. **Done when** it
+   builds for every function in the suite and the dumps have text tests.
+4. **BORROWCK-LOANS** (FND-BORROWCK): section 5's dataflow and conflicts,
+   under `KUSH_BORROWCK=shadow`, which reports every function where its
+   verdict differs from `ownership.rs`. **Done when** there are no
+   disagreements apart from the R3 relaxations, and each trace in section 7
+   is a test that runs both checkers. Diagnostics keep today's wording where
+   tests and `kush reject` examples match on it.
+5. **BORROWCK-SWITCH** (FND-BORROWCK): the new checker decides loans. The old
+   loan rules stay as the shadow oracle for one step. Moves, drops and
+   linearity stay in `ownership.rs`.
+6. **REF-POSITIONS** (FND-REF-POSITIONS), one commit per position:
+   - erase lifetime names from instance keys, which turns on generics
+     (`pick::<&str>`);
+   - tuples;
+   - enum payloads, `Box`, `Vec` and unions, with `Annotated` going;
+   - closures' capture slot (shared with FND-CLOSURE-BORROW);
+   - task results.
+
+   **Done when**, for each position, its rejections are deleted and its
+   `kush reject` examples become `kush eval` examples.
+7. **REF-CLEANUP** (FND-REF-CLEANUP): delete the following:
+   - the ancestry walk and the loan half of `ownership.rs`;
+   - `BorrowSig`, `reference_labels` and `parameter_lifetimes`;
+   - `recursive_lifetimes.rs` and `local_lifetimes.rs`;
+   - the label environments of `variance.rs` (its variance table stays).
+
+   Then merge `lifetimes.md`, `borrowed-records.md`, `borrowed-text.md`,
+   `slices.md` and `borrowing-extensions.md` into reference chapter 6 and
+   `docs/history/`.
+
+Steps 1-2 and 3 are independent. Steps 4-5 need both.
+
+## 9. Decisions for the user
+
+- **R1. Where lifetimes live.**
+  - *Recommended:* region slots beside an erased `Type` (section 3). The slot
+    list is a function of the type, so every position gets regions from one
+    definition, and the `Copy` `Type` keeps its equality and interning.
+  - *Alternative:* a region inside `Type::Ref`, as in Rust. Every `expected ==
+    actual` comparison in the checker (about 440, plus every map keyed by
+    `Type`) would then need an
+    erase-then-compare, and interning would split instances per region.
+- **R2. The borrow-check model.**
+  - *Recommended:* origins as loan sets, with a forward dataflow (Polonius).
+    It is precise for a loan returned on one branch and replaced on another
+    (NLL's "problem case 3"), and it matches the contract's wording ("a set of
+    possible origins"), so trace mapping stays direct.
+  - *Alternative:* NLL, where regions are sets of points. That is a smaller
+    solver, but strictly less precise, and it has no natural home for the
+    downgrade rule of BORROW-EXCL-VIEW-READ.
+- **R3. Relaxations at the switch.** These are the only places where the new
+  checker accepts what today's rejects. The contract says not to relax them
+  silently:
+  - (a) dropping a shared parent view while a derived child is live (the
+    second trace);
+  - (b) reassigning a view local, which today is single-assignment;
+  - (c) last-use release for `&T` and `&mut T` locals, not only slice views.
+
+  *Recommended:* accept all three. None of them lets an access overlap a live
+  loan. Each gets a test, and the contract's row is updated.
+- **R4. Inferred bounds.** Today a missing outlives bound between a parameter
+  lifetime and the result lifetime is inferred from the body, for every
+  function.
+  - *Recommended:* the E1 split. Private free functions infer bounds, and the
+    result's lifetime when it is ambiguous, with one fixed point per call-graph
+    SCC. Methods and exported functions declare them, which keeps an API from
+    depending on its body (and helps SEMVER-CONTRACTS). REF-TYPE-SLOTS counts
+    the signatures that would need a written bound, and the same commit adds
+    them.
+  - *Alternative:* keep inference for every function.
