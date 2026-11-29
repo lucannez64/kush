@@ -582,6 +582,19 @@ fn steps_distinct(left: usize, right: usize, relations: &BTreeSet<(usize, usize)
 }
 /// A container's or record's stored provenance without index-place
 /// identities: see [`FieldBorrow::strip_index_ids`].
+/// FND-REF-CLEANUP: a local loan conflict or escape that the loan-set
+/// checker (`mir::borrowck`) also decides. With `KUSH_OLD_LOANS=soft` it is
+/// not reported, so the suite shows what the loan-set checker misses
+/// without it.
+fn local_loan_rule(diagnostic: Diagnostic) -> Result<()> {
+    static SOFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SOFT.get_or_init(|| std::env::var_os("KUSH_OLD_LOANS").is_some_and(|v| v == "soft")) {
+        Ok(())
+    } else {
+        Err(diagnostic)
+    }
+}
+
 /// A write into a container or record reached through a place whose owner
 /// cannot be identified.
 fn untracked_write(span: Span) -> Diagnostic {
@@ -2390,10 +2403,10 @@ impl Checker<'_> {
                     continue;
                 }
                 if retained.mutable || loan.mutable {
-                    return Err(Diagnostic::new(
+                    local_loan_rule(Diagnostic::new(
                         expr.span,
                         "conflicting slice arguments: a borrowed record field overlaps another view retained by this expression",
-                    ));
+                    ))?;
                 }
             }
             self.temporary_regions.push(RetainedView {
@@ -3644,11 +3657,11 @@ impl Checker<'_> {
             return Ok(());
         };
         if self.has_live_descendant(*slot, ptr, false) {
-            return Err(Diagnostic::new(
+            local_loan_rule(Diagnostic::new(
                 span,
                 "cannot write through a reference while a view, element reference, or pattern binding derived from it is live; wait until that borrow's last use",
             )
-            .with_note(self.locals[*slot].span, "reference declared here"));
+            .with_note(self.locals[*slot].span, "reference declared here"))?;
         }
         Ok(())
     }
@@ -3703,13 +3716,13 @@ impl Checker<'_> {
                 return Ok(());
             }
             if self.capability_suspended(slot, ptr) {
-                return Err(Diagnostic::new(
+                local_loan_rule(Diagnostic::new(
                     span,
                     format!(
                         "cannot {what} a slice view while a child view derived from it is live (a view lent to a spawned task stays live until the scope ends); use the child, or wait until its last use"
                     ),
                 )
-                .with_note(self.locals[slot].span, "view declared here"));
+                .with_note(self.locals[slot].span, "view declared here"))?;
             }
         } else if self.exclusive_loaned_at(slot, ptr) {
             if self.place_borrow {
@@ -3734,7 +3747,7 @@ impl Checker<'_> {
             if crate::executable::is_live_scalar(self.locals[slot].ty)
                 && self.live_scalar_capture(slot, ptr)
             {
-                return Err(Diagnostic::new(
+                return local_loan_rule(Diagnostic::new(
                     span,
                     format!(
                         "cannot {what} a scalar location while a closure that exclusively captures it is live; call the closure first or move this access before its last use"
@@ -3742,11 +3755,15 @@ impl Checker<'_> {
                 )
                 .with_note(self.locals[slot].span, "captured location declared here"));
             }
-            return Err(Diagnostic::new(
-                span,
-                format!("cannot {what} an owner while an exclusive '&mut [T]' view of it is live"),
-            )
-            .with_note(self.locals[slot].span, "owner declared here"));
+            return local_loan_rule(
+                Diagnostic::new(
+                    span,
+                    format!(
+                        "cannot {what} an owner while an exclusive '&mut [T]' view of it is live"
+                    ),
+                )
+                .with_note(self.locals[slot].span, "owner declared here"),
+            );
         }
         Ok(())
     }
@@ -4071,27 +4088,27 @@ impl Checker<'_> {
                 continue;
             }
             if retained.mutable {
-                return Err(Diagnostic::new(
+                local_loan_rule(Diagnostic::new(
                     span,
                     "cannot create a view while an exclusive view retained by this expression (or lent to a spawned task) is live",
-                ));
+                ))?;
             }
             if mutable {
-                return Err(Diagnostic::new(
+                local_loan_rule(Diagnostic::new(
                     span,
                     "cannot create an exclusive view while a shared view retained by this expression (or lent to a spawned task) is live",
-                ));
+                ))?;
             }
         }
         if roots.iter().any(|root| self.exclusive_loans.contains(root)) {
-            return Err(Diagnostic::new(
+            local_loan_rule(Diagnostic::new(
                 span,
                 if mutable {
                     "cannot create a mutable slice view while an exclusive '&mut Record' borrow of the same owner is live in this call"
                 } else {
                     "cannot create a slice view while an exclusive '&mut Record' borrow of the same owner is live in this call"
                 },
-            ));
+            ))?;
         }
         for view in self.live_views_at(ptr) {
             if !self.available[*view] || (cell && self.borrowed_closures.contains_key(view)) {
@@ -4115,11 +4132,11 @@ impl Checker<'_> {
                         continue;
                     }
                     if mutable || leaf.mutable {
-                        return Err(Diagnostic::new(
+                        local_loan_rule(Diagnostic::new(
                             span,
                             "cannot borrow storage that a live record or container still holds a conflicting reference to; use or drop that value first",
                         )
-                        .with_note(self.locals[*view].span, "holder declared here"));
+                        .with_note(self.locals[*view].span, "holder declared here"))?;
                     }
                 }
             }
@@ -4155,8 +4172,10 @@ impl Checker<'_> {
                 } else {
                     "cannot create a shared '&[T]' view while an exclusive '&mut [T]' view of the same owner is live"
                 };
-                return Err(Diagnostic::new(span, what)
-                    .with_note(self.locals[*view].span, "conflicting view declared here"));
+                local_loan_rule(
+                    Diagnostic::new(span, what)
+                        .with_note(self.locals[*view].span, "conflicting view declared here"),
+                )?;
             }
         }
         Ok(())
@@ -4227,11 +4246,12 @@ impl Checker<'_> {
                         if root >= self.parameter_count
                             || !self.parameter_has_borrow_capability(root)
                         {
-                            return Err(Diagnostic::new(
+                            local_loan_rule(Diagnostic::new(
                                 span,
                                 "borrowed return would dangle: the returned view borrows a stack local or temporary",
                             )
-                            .with_note(self.locals[root].span, "borrowed storage declared here"));
+                            .with_note(self.locals[root].span, "borrowed storage declared here"))?;
+                            continue;
                         }
                         if mutable && !self.parameter_is_mutable_capability(root)? {
                             return Err(Diagnostic::new(
@@ -4242,11 +4262,11 @@ impl Checker<'_> {
                         }
                     }
                 } else {
-                    return Err(Diagnostic::new(
+                    local_loan_rule(Diagnostic::new(
                         span,
                         "borrowed return would dangle: the returned view borrows a stack local or temporary",
                     )
-                    .with_note(self.locals[*origin].span, "borrowed storage declared here"));
+                    .with_note(self.locals[*origin].span, "borrowed storage declared here"))?;
                 }
                 continue;
             }
@@ -4274,11 +4294,11 @@ impl Checker<'_> {
                     .with_note(self.locals[*origin].span, "shared view declared here"));
                 }
             } else {
-                return Err(Diagnostic::new(
+                local_loan_rule(Diagnostic::new(
                     span,
                     "borrowed return would dangle: the returned view borrows a stack local or temporary",
                 )
-                .with_note(self.locals[*origin].span, "borrowed storage declared here"));
+                .with_note(self.locals[*origin].span, "borrowed storage declared here"))?;
             }
         }
         Ok(())
@@ -4347,11 +4367,12 @@ impl Checker<'_> {
                         if root >= self.parameter_count
                             || !self.parameter_has_borrow_capability(root)
                         {
-                            return Err(Diagnostic::new(
+                            local_loan_rule(Diagnostic::new(
                                 span,
                                 "returned reference would dangle: it is reborrowed from a stack local or by-value parameter",
                             )
-                            .with_note(self.locals[root].span, "borrowed storage declared here"));
+                            .with_note(self.locals[root].span, "borrowed storage declared here"))?;
+                            continue;
                         }
                         if mutable && !self.parameter_is_mutable_capability(root)? {
                             return Err(Diagnostic::new(
@@ -4362,11 +4383,11 @@ impl Checker<'_> {
                         }
                     }
                 } else {
-                    return Err(Diagnostic::new(
+                    local_loan_rule(Diagnostic::new(
                         span,
                         "returned reference would dangle: it borrows a stack local, a record value, or another non-reference place",
                     )
-                    .with_note(self.locals[*origin].span, "borrowed storage declared here"));
+                    .with_note(self.locals[*origin].span, "borrowed storage declared here"))?;
                 }
                 continue;
             }
@@ -4392,11 +4413,12 @@ impl Checker<'_> {
                             && !self.locals[root].ty.is_slice()
                             && !self.is_carrier_type(self.locals[root].ty))
                     {
-                        return Err(Diagnostic::new(
+                        local_loan_rule(Diagnostic::new(
                             span,
                             "returned reference would dangle: it is reborrowed from a stack local, a by-value parameter, or another non-reference place",
                         )
-                        .with_note(self.locals[root].span, "borrowed storage declared here"));
+                        .with_note(self.locals[root].span, "borrowed storage declared here"))?;
+                        continue;
                     }
                     if !self.parameter_carries_lifetime(root, lifetime, mutable)? {
                         return Err(Diagnostic::new(
@@ -4417,11 +4439,12 @@ impl Checker<'_> {
                     && !self.locals[*origin].ty.is_slice()
                     && !self.is_carrier_type(self.locals[*origin].ty))
             {
-                return Err(Diagnostic::new(
+                local_loan_rule(Diagnostic::new(
                     span,
                     "returned reference would dangle: it borrows a stack local, a record value, or another non-reference place",
                 )
-                .with_note(self.locals[*origin].span, "borrowed storage declared here"));
+                .with_note(self.locals[*origin].span, "borrowed storage declared here"))?;
+                continue;
             }
             if !self.parameter_carries_lifetime(*origin, lifetime, mutable)? {
                 return Err(Diagnostic::new(
@@ -4641,11 +4664,13 @@ impl Checker<'_> {
             }
             return Ok(());
         }
-        Err(Diagnostic::new(
-            span,
-            "returned borrowed record would dangle: it borrows a stack local or temporary",
+        local_loan_rule(
+            Diagnostic::new(
+                span,
+                "returned borrowed record would dangle: it borrows a stack local or temporary",
+            )
+            .with_note(self.locals[origin].span, "borrowed storage declared here"),
         )
-        .with_note(self.locals[origin].span, "borrowed storage declared here"))
     }
     /// Whether the value of `expr` is a direct move of a linear binding,
     /// including through value-position blocks, `if`, and `match`.
@@ -4956,11 +4981,11 @@ impl Checker<'_> {
                     || self.temporary_exclusive.contains(&slot)
                     || self.any_loan_at(slot, expr_ptr)
                 {
-                    return Err(Diagnostic::new(
+                    local_loan_rule(Diagnostic::new(
                         span,
                         "cannot create an exclusive '&mut Record' (or '&mut dyn') borrow while another borrow or view of the same owner is live",
                     )
-                    .with_note(self.locals[slot].span, "owner declared here"));
+                    .with_note(self.locals[slot].span, "owner declared here"))?;
                 }
                 self.temporary_exclusive.insert(slot);
                 if record {
@@ -4968,11 +4993,11 @@ impl Checker<'_> {
                 }
             } else {
                 if self.exclusive_loaned_at(slot, expr_ptr) {
-                    return Err(Diagnostic::new(
+                    local_loan_rule(Diagnostic::new(
                         span,
                         "cannot create a shared '&Record' (or '&dyn') borrow while an exclusive borrow of the same owner is live",
                     )
-                    .with_note(self.locals[slot].span, "owner declared here"));
+                    .with_note(self.locals[slot].span, "owner declared here"))?;
                 }
                 self.temporary_shared.insert(slot);
                 if record {
@@ -5129,10 +5154,10 @@ impl Checker<'_> {
                 continue;
             }
             if retained.mutable || mutable {
-                return Err(Diagnostic::new(
+                local_loan_rule(Diagnostic::new(
                     expr.span,
                     "conflicting slice arguments: an exclusive view overlaps another view retained by this expression",
-                ));
+                ))?;
             }
         }
         self.temporary_regions.push(RetainedView {
@@ -5296,17 +5321,19 @@ impl Checker<'_> {
                 .iter()
                 .find(|slot| origins.contains(slot) && !self.is_local_view(**slot))
             {
-                return Err(Diagnostic::new(
-                    tail.span,
-                    if tail.ty.is_view() {
-                        "slice view would outlive the lexical scope of its owner"
-                    } else if tail.ty.is_ref() {
-                        "reference escapes the lexical scope of the storage it borrows"
-                    } else {
-                        "borrowed record would outlive the lexical scope of its owner"
-                    },
-                )
-                .with_note(self.locals[*owner].span, "owner declared here"));
+                local_loan_rule(
+                    Diagnostic::new(
+                        tail.span,
+                        if tail.ty.is_view() {
+                            "slice view would outlive the lexical scope of its owner"
+                        } else if tail.ty.is_ref() {
+                            "reference escapes the lexical scope of the storage it borrows"
+                        } else {
+                            "borrowed record would outlive the lexical scope of its owner"
+                        },
+                    )
+                    .with_note(self.locals[*owner].span, "owner declared here"),
+                )?;
             }
         }
         // A call may have written a borrow of a block-local owner into an
@@ -5340,11 +5367,11 @@ impl Checker<'_> {
                         .is_some_and(|sources| sources.contains(slot))
             });
             if escapes {
-                return Err(Diagnostic::new(
+                local_loan_rule(Diagnostic::new(
                     block_span(block),
                     "borrow escapes the lexical scope of its owner: an outer container was updated with a reference to this block-local value",
                 )
-                .with_note(self.locals[*slot].span, "owner declared here"));
+                .with_note(self.locals[*slot].span, "owner declared here"))?;
             }
         }
         if block.ty != Type::Never {
@@ -5366,11 +5393,13 @@ impl Checker<'_> {
         } else {
             for slot in &slots {
                 if self.loans.contains(slot) && !self.is_local_view(*slot) {
-                    return Err(Diagnostic::new(
-                        block_span(block),
-                        "borrow escapes the lexical scope of its owner",
-                    )
-                    .with_note(self.locals[*slot].span, "owner declared here"));
+                    local_loan_rule(
+                        Diagnostic::new(
+                            block_span(block),
+                            "borrow escapes the lexical scope of its owner",
+                        )
+                        .with_note(self.locals[*slot].span, "owner declared here"),
+                    )?;
                 }
             }
         }
@@ -5495,10 +5524,10 @@ impl Checker<'_> {
                     ));
                 }
                 if self.loans.contains(&slot) || self.any_loan_at(slot, expr_ptr) {
-                    return Err(Diagnostic::new(
+                    local_loan_rule(Diagnostic::new(
                         expr.span,
                         "cannot move an owner while it is borrowed by this call or a slice view",
-                    ));
+                    ))?;
                 }
                 self.available[slot] = false;
                 self.moved_at[slot] = Some(expr.span);
@@ -5882,11 +5911,11 @@ impl Checker<'_> {
                         || (self.is_local_view(*slot)
                             && self.capability_suspended(*slot, expr_ptr)))
                 {
-                    return Err(Diagnostic::new(
+                    local_loan_rule(Diagnostic::new(
                         expr.span,
                         "cannot move or drop an owner or view while a slice view derived from it is live",
                     )
-                    .with_note(self.locals[*slot].span, "value declared here"));
+                    .with_note(self.locals[*slot].span, "value declared here"))?;
                 }
                 self.expr(value)?
             }
@@ -6061,18 +6090,24 @@ impl Checker<'_> {
                     if crate::executable::is_live_scalar(self.locals[slot].ty)
                         && self.live_scalar_capture(slot, expr_ptr)
                     {
-                        return Err(Diagnostic::new(
+                        local_loan_rule(Diagnostic::new(
                             expr.span,
                             "cannot assign to a scalar location while a closure capturing it is live; call the closure first or move this write after its last use",
                         )
-                        .with_note(self.locals[slot].span, "captured location declared here"));
+                        .with_note(self.locals[slot].span, "captured location declared here"))?;
                     }
-                    return Err(Diagnostic::new(
+                    local_loan_rule(Diagnostic::new(
                         expr.span,
                         "cannot replace an owner while a slice view or reference borrows it",
-                    ));
+                    ))?;
                 }
-                if self.loans.contains(&slot) || (self.moves(self.locals[slot].ty) && self.guard) {
+                if self.loans.contains(&slot) {
+                    local_loan_rule(Diagnostic::new(
+                        expr.span,
+                        "cannot replace an owner in a guard or while it is borrowed by a call",
+                    ))?;
+                }
+                if self.moves(self.locals[slot].ty) && self.guard {
                     return Err(Diagnostic::new(
                         expr.span,
                         "cannot replace an owner in a guard or while it is borrowed by a call",
@@ -7088,11 +7123,13 @@ impl Checker<'_> {
                     &through_coerce(array).kind
                     && self.any_loan_at(*slot, expr_ptr)
                 {
-                    return Err(Diagnostic::new(
-                        expr.span,
-                        "cannot pop from a DynArray while a slice view of it is live",
-                    )
-                    .with_note(self.locals[*slot].span, "owner declared here"));
+                    local_loan_rule(
+                        Diagnostic::new(
+                            expr.span,
+                            "cannot pop from a DynArray while a slice view of it is live",
+                        )
+                        .with_note(self.locals[*slot].span, "owner declared here"),
+                    )?;
                 }
                 self.expr(array)?;
             }
@@ -7413,7 +7450,7 @@ impl Checker<'_> {
                                 .iter()
                                 .find(|slot| origins.contains(slot) && !self.is_local_view(**slot))
                             {
-                                return Err(Diagnostic::new(
+                                local_loan_rule(Diagnostic::new(
                                     arm.body.span,
                                     if arm.body.ty.is_view() {
                                         "slice view would outlive the lexical scope of its owner"
@@ -7423,7 +7460,7 @@ impl Checker<'_> {
                                         "borrowed record would outlive the lexical scope of its owner"
                                     },
                                 )
-                                .with_note(self.locals[*owner].span, "owner declared here"));
+                                .with_note(self.locals[*owner].span, "owner declared here"))?;
                             }
                         }
                         self.exit_check(
@@ -7434,10 +7471,10 @@ impl Checker<'_> {
                     }
                     for slot in bindings {
                         if self.loans.contains(&slot) && !self.is_local_view(slot) {
-                            return Err(Diagnostic::new(
+                            local_loan_rule(Diagnostic::new(
                                 expr.span,
                                 "borrow escapes a match binding's scope",
-                            ));
+                            ))?;
                         }
                         self.available[slot] = false;
                     }
@@ -7505,10 +7542,10 @@ impl Checker<'_> {
                                 .iter()
                                 .find(|owner| bound.contains(owner) && !self.is_local_view(**owner))
                             {
-                                return Err(Diagnostic::new(
+                                local_loan_rule(Diagnostic::new(
                                     value.span,
                                     "borrowed loop result would outlive the lexical scope of its owner",
-                                ).with_note(self.locals[*owner].span, "owner declared here"));
+                                ).with_note(self.locals[*owner].span, "owner declared here"))?;
                             }
                         }
                         self.loops

@@ -12,6 +12,7 @@ use super::*;
 use crate::executable::Statement as TreeStatement;
 use crate::executable::{Expr, ExprKind, Function, Pattern, Target};
 use crate::executable::{Pointee, RefKind};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn build(program: &Executable, index: usize) -> Result<Body, String> {
     build_with(program, index, false).map(|(body, _)| body)
@@ -88,7 +89,14 @@ fn build_with(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let info = builder.check.map(|state| state.info);
+    let info = builder.check.map(|mut state| {
+        for group in state.splits.into_values() {
+            if group.len() > 1 {
+                state.info.siblings.push(group);
+            }
+        }
+        state.info
+    });
     let mut body = Body {
         name: function.name.clone(),
         parameters: function.parameters,
@@ -113,6 +121,9 @@ struct CheckState {
     scopes: Vec<Vec<LocalId>>,
     /// The enclosing suspendable bodies, by index into `info.suspendables`.
     suspendables: Vec<usize>,
+    /// The loans each `Slice.split_at_mut` group's sides take; each group
+    /// becomes a sibling group of `info`.
+    splits: BTreeMap<usize, BTreeSet<(BlockId, usize)>>,
 }
 
 /// A one-word value with no ownership.
@@ -819,7 +830,7 @@ impl Builder<'_> {
             }
             // An element: its checked address in a pointer local, then the
             // element behind it.
-            ExprKind::PlaceIndex { base, index, .. } => {
+            ExprKind::PlaceIndex { base, index, id } => {
                 let element_base = if base.ty.is_slice() {
                     let Some(view) = self.expr(base)? else {
                         return Ok(None);
@@ -841,6 +852,14 @@ impl Builder<'_> {
                     Rvalue::ElementAddress(element_base, index),
                     expr.span,
                 );
+                // The checker's identity of this element place, which
+                // `Function::index_relations` proves distinct from others.
+                if let (Some(current), Some(state)) = (self.current, &mut self.check)
+                    && let Some(last) = self.blocks[current].statements.len().checked_sub(1)
+                    && state.info.loans.contains_key(&(current, last))
+                {
+                    state.info.index_places.insert((current, last), *id);
+                }
                 Place {
                     local: pointer,
                     deref: true,
@@ -898,8 +917,21 @@ impl Builder<'_> {
         if let Some(state) = &mut self.check {
             state.scopes.push(Vec::new());
         }
-        let value = self.block_inner(block);
+        let mut value = self.block_inner(block);
         if self.check.is_some() {
+            // The block's value is read before its locals' storage ends: a
+            // tail that reads a place (`*p`) becomes a statement first.
+            if let Ok(Some(Operand::Copy(place))) = value
+                && !matches!(block.ty, Type::Never)
+            {
+                let temp = self.temp(block.ty);
+                let span = block
+                    .tail
+                    .as_ref()
+                    .map_or(crate::Span::default(), |tail| tail.span);
+                self.assign(temp, Rvalue::Use(Operand::Copy(place)), span);
+                value = Ok(Some(Operand::Copy(Place::local(temp))));
+            }
             if matches!(value, Ok(Some(_))) {
                 self.end_scopes(depth);
             }
@@ -1016,7 +1048,30 @@ impl Builder<'_> {
         if !plain(self.program, expr.ty) {
             return Err(format!("a value of type {:?}", expr.ty));
         }
-        self.expression(expr)
+        // The two sides of one `Slice.split_at_mut` are disjoint: the loans
+        // each side's view takes are siblings (FND-BORROWCK).
+        let split = match &expr.kind {
+            ExprKind::Slice {
+                split: Some((group, _)),
+                ..
+            } => self.check.as_ref().map(|state| {
+                let before = state.info.loans.keys().copied().collect::<BTreeSet<_>>();
+                (*group, before)
+            }),
+            _ => None,
+        };
+        let value = self.expression(expr)?;
+        if let (Some((group, before)), Some(state)) = (split, &mut self.check) {
+            let new = state
+                .info
+                .loans
+                .keys()
+                .filter(|position| !before.contains(position))
+                .copied()
+                .collect::<Vec<_>>();
+            state.splits.entry(group).or_default().extend(new);
+        }
+        Ok(value)
     }
 
     /// `slot = value` for a new binding. When `value` moves a temporary
@@ -1107,6 +1162,15 @@ impl Builder<'_> {
                         None => return Err("a drop of a constant".into()),
                     };
                     self.drop_place(place, span);
+                } else if self.check.is_some()
+                    && !matches!(value.ty, Type::Ref(..))
+                    && let Some(place) = operand.place()
+                {
+                    // Dropping plain data does nothing at run time, but it
+                    // is a move for the borrow checker: the value may not be
+                    // borrowed. A reference owns nothing (R3a).
+                    let sink = self.temp(value.ty);
+                    self.assign(sink, Rvalue::Use(Operand::Move(place)), span);
                 }
                 Self::no_value(expr.ty)
             }

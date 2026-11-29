@@ -98,6 +98,23 @@ struct Checker<'a> {
     created_by: BTreeMap<LocalId, BTreeSet<LoanId>>,
     /// Each local's set in a [`State`], then the activated loans' set.
     slot: Vec<usize>,
+    /// The implicit loans a statement takes: a closure's address captures,
+    /// and reborrows by copying an exclusive reference.
+    captures_at: BTreeMap<(BlockId, usize), Vec<LoanId>>,
+    /// The address-capture loans among them: closures may share a scalar
+    /// cell, so these never conflict with each other.
+    cells: BTreeSet<LoanId>,
+    /// Temporaries assigned once from a copy of a reference, and the local
+    /// each finally copies: using one is an access through that local.
+    aliases: BTreeMap<LocalId, LocalId>,
+    /// The loan each loan was taken through, when its path was rewritten
+    /// through that loan's temporary: a loan never conflicts with these.
+    parent_of: Vec<Option<LoanId>>,
+    /// Each loan's element-place identity (`CheckInfo::index_places`).
+    element: Vec<Option<usize>>,
+    /// The element places the function's facts prove at distinct indices
+    /// (`Function::index_relations`).
+    relations: BTreeSet<(usize, usize)>,
 }
 
 fn loan_at_destination(
@@ -144,12 +161,106 @@ impl Rejection {
     }
 }
 
+/// Root each loan's path at the storage it names, not at the builder's
+/// temporaries: a temporary assigned once from a copy of a reference
+/// (`_5 = copy view`) names what the reference names, and one assigned once
+/// by a loan (an element address, an autoref) names that loan's place, so
+/// `_6.*` with `_6 = element _5[i]` is `view.*[i]`. Two borrows of one
+/// element through different copies then overlap.
+fn canonical_paths(
+    body: &Body,
+    loans: &mut [((BlockId, usize), Loan)],
+    created: &BTreeMap<LocalId, BTreeSet<LoanId>>,
+    element: &mut [Option<usize>],
+    parent_of: &mut [Option<LoanId>],
+) -> BTreeMap<LocalId, LocalId> {
+    let mut assigned = vec![0usize; body.locals.len()];
+    let mut copy_of = BTreeMap::new();
+    for data in &body.blocks {
+        for statement in &data.statements {
+            let StatementKind::Assign(place, rvalue) = &statement.kind;
+            if place.deref || place.field.is_some() {
+                continue;
+            }
+            assigned[place.local] += 1;
+            if let Rvalue::Use(Operand::Copy(source) | Operand::Move(source)) = rvalue
+                && !source.deref
+                && source.field.is_none()
+                && matches!(body.locals[source.local].ty, Type::Ref(..))
+            {
+                copy_of.insert(place.local, source.local);
+            }
+        }
+        if let TerminatorKind::Call { destination, .. } = &data.terminator.kind {
+            assigned[*destination] += 1;
+        }
+    }
+    let once = |local: LocalId| body.locals[local].temporary && assigned[local] == 1;
+    // Each rewrite moves a path to an earlier-assigned local, so this ends;
+    // the bound guards against a cycle in malformed MIR.
+    for _ in 0..body.locals.len().max(1) {
+        let mut changed = false;
+        for id in 0..loans.len() {
+            let path = loans[id].1.path.clone();
+            if !once(path.local) {
+                continue;
+            }
+            let rewritten = if let Some(source) = copy_of.get(&path.local) {
+                Some(BorrowPath {
+                    local: *source,
+                    steps: path.steps.clone(),
+                })
+            } else if path.steps.first() == Some(&PathStep::Deref)
+                && let Some(parents) = created.get(&path.local)
+                && let [parent] = parents.iter().collect::<Vec<_>>().as_slice()
+                && **parent != id
+            {
+                let mut parent_path = loans[**parent].1.path.clone();
+                parent_path.steps.extend(path.steps[1..].iter().cloned());
+                // A reference to an element is that element.
+                if element[id].is_none() {
+                    element[id] = element[**parent];
+                }
+                parent_of[id] = Some(**parent);
+                Some(parent_path)
+            } else {
+                None
+            };
+            if let Some(rewritten) = rewritten
+                && rewritten != path
+            {
+                loans[id].1.path = rewritten;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // The copies, each resolved to the local it finally names.
+    let mut aliases = BTreeMap::new();
+    for (&copy, &source) in &copy_of {
+        if !once(copy) {
+            continue;
+        }
+        let mut root = source;
+        for _ in 0..body.locals.len() {
+            match copy_of.get(&root) {
+                Some(next) if once(root) => root = *next,
+                _ => break,
+            }
+        }
+        aliases.insert(copy, root);
+    }
+    aliases
+}
+
 /// Check one function's check MIR.
 pub(crate) fn check(program: &Executable, index: usize) -> Result<(), String> {
     let (body, info) = super::build::build_check(program, index)?;
-    Checker::new(program, &body, &info)
-        .run()
-        .map_err(|rejection| rejection.reason)
+    let mut checker = Checker::new(program, &body, &info);
+    checker.relations = program.functions[index].index_relations.clone();
+    checker.run().map_err(|rejection| rejection.reason)
 }
 
 /// Check one function as the deciding borrow checker (FND-BORROWCK-SWITCH):
@@ -166,7 +277,8 @@ pub(crate) fn decide(program: &Executable, index: usize) -> Result<(), crate::Di
             ),
         )
     })?;
-    let checker = Checker::new(program, &body, &info);
+    let mut checker = Checker::new(program, &body, &info);
+    checker.relations = function.index_relations.clone();
     let Err(rejection) = checker.run() else {
         return Ok(());
     };
@@ -253,19 +365,10 @@ fn overlaps(left: &[PathStep], right: &[PathStep]) -> bool {
                 }
             }
             (PathStep::ConstIndex(x), PathStep::ConstIndex(y)) if x != y => return false,
-            // `[..m]` and `[m..]`: the halves of a split.
-            (
-                PathStep::Subrange {
-                    start: a_start,
-                    end: a_end,
-                },
-                PathStep::Subrange {
-                    start: b_start,
-                    end: b_end,
-                },
-            ) if (a_end.is_some() && a_end == b_start) || (b_end.is_some() && b_end == a_start) => {
-                return false;
-            }
+            // Ranges always overlap here. The two sides of one
+            // `Slice.split_at_mut` are a sibling group instead
+            // (`CheckInfo::siblings`): an operand that names the same local
+            // twice may hold different values at the two borrows.
             (PathStep::Deref, PathStep::Deref) => {}
             _ => return true,
         }
@@ -281,7 +384,7 @@ enum Access {
 
 impl<'a> Checker<'a> {
     fn new(program: &'a Executable, body: &'a Body, info: &'a CheckInfo) -> Self {
-        let loans = info
+        let mut loans = info
             .loans
             .iter()
             .map(|(position, loan)| (*position, loan.clone()))
@@ -290,11 +393,153 @@ impl<'a> Checker<'a> {
             .iter()
             .enumerate()
             .map(|(id, (position, _))| (*position, id))
-            .collect();
+            .collect::<BTreeMap<_, _>>();
+        // `&mut v[..]` borrows `v` through an autoref temporary typed `&Vec`:
+        // an exclusive loan taken through a temporary's reference makes the
+        // loan that created the temporary exclusive too.
+        let created = loan_at_destination(body, &loan_at);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for id in 0..loans.len() {
+                let path = &loans[id].1.path;
+                if loans[id].1.borrow != Borrow::Exclusive
+                    || path.steps.first() != Some(&PathStep::Deref)
+                    || !body.locals[path.local].temporary
+                {
+                    continue;
+                }
+                for parent in created.get(&path.local).into_iter().flatten() {
+                    if loans[*parent].1.borrow != Borrow::Exclusive {
+                        loans[*parent].1.borrow = Borrow::Exclusive;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let mut element = loans
+            .iter()
+            .map(|(position, _)| info.index_places.get(position).copied())
+            .collect::<Vec<_>>();
+        let mut parent_of = vec![None; loans.len()];
+        let aliases = canonical_paths(body, &mut loans, &created, &mut element, &mut parent_of);
+        // A closure's address captures (call-scoped scalar captures) are
+        // loans of their locals, exclusive when the closure writes them.
+        let mut captures_at: BTreeMap<(BlockId, usize), Vec<LoanId>> = BTreeMap::new();
+        let mut cells = BTreeSet::new();
+        // A copy of an exclusive reference kept in a source local or a
+        // closure is a reborrow of what it points to (`let q = &*p` is a
+        // copy of `p`).
+        let reborrow = |operand: &Operand| match operand {
+            Operand::Copy(source) | Operand::Move(source)
+                if !source.deref
+                    && source.field.is_none()
+                    && matches!(
+                        body.locals[source.local].ty,
+                        Type::Ref(RefKind::Exclusive, _)
+                    ) =>
+            {
+                Some(source.local)
+            }
+            _ => None,
+        };
+        for (block, data) in body.blocks.iter().enumerate() {
+            for (index, statement) in data.statements.iter().enumerate() {
+                let StatementKind::Assign(place, rvalue) = &statement.kind;
+                let copied = match rvalue {
+                    Rvalue::Use(operand)
+                        if !place.deref
+                            && place.field.is_none()
+                            && !aliases.contains_key(&place.local) =>
+                    {
+                        reborrow(operand).map(|source| {
+                            let shared = matches!(
+                                body.locals[place.local].ty,
+                                Type::Ref(RefKind::Shared, _)
+                            );
+                            vec![(source, shared)]
+                        })
+                    }
+                    Rvalue::FnValue { captures, .. } => Some(
+                        captures
+                            .iter()
+                            .filter_map(|capture| match capture {
+                                Capture::Value(operand) => reborrow(operand),
+                                Capture::Address(_) => None,
+                            })
+                            .map(|source| (source, false))
+                            .collect(),
+                    ),
+                    _ => None,
+                };
+                for (source, shared) in copied.into_iter().flatten() {
+                    captures_at
+                        .entry((block, index))
+                        .or_default()
+                        .push(loans.len());
+                    loans.push((
+                        (block, index),
+                        Loan {
+                            borrow: if shared {
+                                Borrow::Shared
+                            } else {
+                                Borrow::Exclusive
+                            },
+                            path: BorrowPath {
+                                local: source,
+                                steps: vec![PathStep::Deref],
+                            },
+                        },
+                    ));
+                    element.push(None);
+                    parent_of.push(None);
+                }
+                let Rvalue::FnValue { function, captures } = rvalue else {
+                    continue;
+                };
+                for (position, capture) in captures.iter().enumerate() {
+                    let Capture::Address(local) = capture else {
+                        continue;
+                    };
+                    let writes = program
+                        .functions
+                        .get(*function)
+                        .and_then(|callee| callee.capture_writes.get(position))
+                        .copied()
+                        .unwrap_or(true);
+                    captures_at
+                        .entry((block, index))
+                        .or_default()
+                        .push(loans.len());
+                    cells.insert(loans.len());
+                    loans.push((
+                        (block, index),
+                        Loan {
+                            borrow: if writes {
+                                Borrow::Exclusive
+                            } else {
+                                Borrow::Shared
+                            },
+                            path: BorrowPath {
+                                local: *local,
+                                steps: Vec::new(),
+                            },
+                        },
+                    ));
+                    element.push(None);
+                    parent_of.push(None);
+                }
+            }
+        }
+        // A loan's destination holds it whatever its type: an element
+        // address is carried in a word-typed temporary.
         let borrowing = body
             .locals
             .iter()
-            .map(|local| holds_borrow(program, local.ty, &mut Vec::new()))
+            .enumerate()
+            .map(|(local, decl)| {
+                created.contains_key(&local) || holds_borrow(program, decl.ty, &mut Vec::new())
+            })
             .collect::<Vec<_>>();
         let mut slots = 0;
         let mut slot = borrowing
@@ -308,12 +553,20 @@ impl<'a> Checker<'a> {
                 }
             })
             .collect::<Vec<_>>();
+        // The activated loans, then the loans lent to spawned tasks.
         slot.push(slots);
+        slot.push(slots + 1);
         Checker {
+            captures_at,
+            cells,
             program,
             body,
             info,
-            created_by: loan_at_destination(body, &loan_at),
+            created_by: created,
+            aliases,
+            element,
+            parent_of,
+            relations: BTreeSet::new(),
             placeholders: loans.len(),
             loans,
             loan_at,
@@ -325,7 +578,8 @@ impl<'a> Checker<'a> {
     /// A state with no loans: a set per borrowing local, the activated
     /// loans, and the sink.
     fn empty_state(&self) -> State<'_> {
-        let sets = self.slot.last().map_or(0, |activated| activated + 2);
+        // ... the lent loans' set is the last slot; then the sink.
+        let sets = self.slot.last().map_or(0, |lent| lent + 2);
         State {
             slot: &self.slot,
             sets: vec![BTreeSet::new(); sets],
@@ -401,6 +655,30 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether `ancestor` is a loan `loan` was taken through.
+    fn is_ancestor(&self, ancestor: LoanId, loan: LoanId) -> bool {
+        let mut current = self.parent_of.get(loan).copied().flatten();
+        for _ in 0..self.parent_of.len() {
+            match current {
+                Some(parent) if parent == ancestor => return true,
+                Some(parent) => current = self.parent_of[parent],
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether two loans borrow elements the facts prove distinct.
+    fn distinct_elements(&self, left: LoanId, right: LoanId) -> bool {
+        match (
+            self.element.get(left).copied().flatten(),
+            self.element.get(right).copied().flatten(),
+        ) {
+            (Some(a), Some(b)) => a != b && self.relations.contains(&(a.min(b), a.max(b))),
+            _ => false,
+        }
+    }
+
     fn is_placeholder(&self, loan: LoanId) -> bool {
         loan >= self.placeholders
     }
@@ -471,8 +749,43 @@ impl<'a> Checker<'a> {
     }
 
     /// The loans a call's result may carry.
-    fn call_result(&self, state: &State, callee: &Callee, args: &[Operand]) -> BTreeSet<LoanId> {
+    fn call_result(
+        &self,
+        state: &State,
+        callee: &Callee,
+        args: &[Operand],
+        destination: LocalId,
+    ) -> BTreeSet<LoanId> {
         let mut out = BTreeSet::new();
+        // A cleared vector holds no elements, so no loans; a compiled
+        // artifact's entry address is code, not a borrow of the artifact
+        // (`Code.call(&owner, ..)` returns only what the code returns).
+        if let Callee::Builtin { index, .. } = callee
+            && let Some(
+                crate::executable::Target::Vec(
+                    crate::executable::VecOp::Clear | crate::executable::VecOp::ClearBorrowed,
+                    _,
+                )
+                | crate::executable::Target::StageEntry(_),
+            ) = self.body.builtins.0.get(*index)
+        {
+            return out;
+        }
+        // A builtin that returns a reference returns one it read from a
+        // receiver; one that returns a container or record may store a
+        // borrow argument in it. A dispatched method call (`dyn`, union) is
+        // user code with any signature: every argument may reach its result.
+        let dispatch = matches!(
+            callee,
+            Callee::Builtin { index, .. } if matches!(
+                self.body.builtins.0.get(*index),
+                Some(
+                    crate::executable::Target::DynCall { .. }
+                        | crate::executable::Target::UnionBorrowCall { .. }
+                )
+            )
+        );
+        let stores = dispatch || !matches!(self.body.locals[destination].ty, Type::Ref(..));
         if let Callee::Indirect(function) = callee {
             out.extend(self.carried(state, function));
         }
@@ -529,7 +842,26 @@ impl<'a> Checker<'a> {
                 // reaches a named result. The loans the container holds
                 // always may.
                 let own_flows = match callee {
-                    Callee::Builtin { .. } => false,
+                    // A container result may store a borrow argument
+                    // (`Vec.push(v, &x)`, `Box.new(&p)`), but not a
+                    // reference to a container of borrows, which is a
+                    // receiver it reads.
+                    Callee::Builtin { .. } if dispatch => true,
+                    Callee::Builtin { .. } => {
+                        stores
+                            && !Self::operand_local(arg).is_some_and(|local| {
+                                match self.body.locals[local].ty {
+                                    Type::Ref(_, Pointee::Value(p) | Pointee::Elements(p)) => {
+                                        holds_borrow(
+                                            self.program,
+                                            self.program.pointees[p],
+                                            &mut Vec::new(),
+                                        )
+                                    }
+                                    _ => false,
+                                }
+                            })
+                    }
                     Callee::Function(index) => {
                         let function = &self.program.functions[*index];
                         let result = lifetimes_of(
@@ -583,12 +915,21 @@ impl<'a> Checker<'a> {
             state[self.activated()].extend(used);
         }
         // Only a loan the builder puts in a temporary (an argument's autoref)
-        // is two-phase; one bound to a source local is active at once.
+        // is two-phase; one bound to a source local is active at once, and
+        // so is every loan the bound value carries (`let v = &mut a[..]`
+        // derives the view from an autoref temporary).
         if let Some(&loan) = self.loan_at.get(&position)
             && !self.body.locals[place.local].temporary
         {
+            let mut carried = rvalue_operands(rvalue)
+                .iter()
+                .flat_map(|operand| self.carried(state, operand))
+                .collect::<Vec<_>>();
+            // A reborrow `&*p` also binds what `p` reaches.
+            carried.extend(state[self.loans[loan].1.path.local].iter().copied());
+            carried.push(loan);
             let activated = self.activated();
-            state[activated].insert(loan);
+            state[activated].extend(carried);
         }
         // `Box.set(&mut b, v)` replaces the payload: the box now holds exactly
         // the new payload's loans (a replaced leaf's loan is released).
@@ -606,14 +947,40 @@ impl<'a> Checker<'a> {
                 .filter(|path| path.steps.is_empty())
                 .map(|path| path.local)
                 .collect::<Vec<_>>();
+            if boxes.is_empty() {
+                // A box inside a record, or behind another reference: what
+                // holds it may now hold the payload's loans too.
+                for referent in self.referents(state, local) {
+                    state[referent].extend(payload.iter().copied());
+                }
+                if let Some(&root) = self.aliases.get(&local) {
+                    state[root].extend(payload.iter().copied());
+                }
+                state[local].extend(payload.iter().copied());
+            }
             for owner in boxes {
                 state[owner] = payload.clone();
             }
         }
+        // A spawned task keeps what its closure carries until the scope
+        // joins it.
+        if let Rvalue::Task(crate::mir::TaskOp::Spawn { .. }, operands) = rvalue {
+            let lent = operands
+                .iter()
+                .flat_map(|operand| self.carried(state, operand))
+                .collect::<Vec<_>>();
+            let slot = self.lent();
+            state[slot].extend(lent);
+        }
+        let captured = self.captures_at.get(&position);
+        if let Some(captured) = captured {
+            let activated = self.activated();
+            state[activated].extend(captured.iter().copied());
+        }
         if !self.borrowing[place.local] {
             return;
         }
-        let incoming = if let Some(&loan) = self.loan_at.get(&position) {
+        let mut incoming = if let Some(&loan) = self.loan_at.get(&position) {
             let path = &self.loans[loan].1.path;
             let mut origin = BTreeSet::from([loan]);
             // The reference also reaches the loans its referent holds (a
@@ -630,11 +997,16 @@ impl<'a> Checker<'a> {
                 .flat_map(|operand| self.carried(state, operand))
                 .collect()
         };
+        incoming.extend(captured.into_iter().flatten().copied());
         // A write through a reference stores into its referent: every local
         // the reference may point into now also holds what was written.
         if place.deref {
             for referent in self.referents(state, place.local) {
                 state[referent].extend(incoming.iter().copied());
+            }
+            // Through a copy temporary, the copied reference sees it too.
+            if let Some(&root) = self.aliases.get(&place.local) {
+                state[root].extend(incoming.iter().copied());
             }
         }
         if place.deref || place.field.is_some() {
@@ -716,7 +1088,7 @@ impl<'a> Checker<'a> {
                 state[target].extend(values);
             }
             if self.borrowing[*destination] {
-                state[*destination] = self.call_result(state, callee, args);
+                state[*destination] = self.call_result(state, callee, args, *destination);
             }
             state[self.activated()].extend(used);
         }
@@ -725,6 +1097,13 @@ impl<'a> Checker<'a> {
     /// The state's extra slot after the locals: the activated loans.
     fn activated(&self) -> usize {
         self.body.locals.len()
+    }
+
+    /// The state's slot after the activated loans: loans lent to a spawned
+    /// task, live until the function returns (the scope joins its children
+    /// after its body).
+    fn lent(&self) -> usize {
+        self.body.locals.len() + 1
     }
 
     /// The origins at each block's entry.
@@ -883,12 +1262,18 @@ impl<'a> Checker<'a> {
                 }
                 // Only a local that can hold a borrow can keep a loan live.
                 let holding = |local: &LocalId| self.borrowing[*local];
-                live.extend(
-                    Self::terminator_uses(&data.terminator.kind)
-                        .into_iter()
-                        .filter(holding),
-                );
-                self.kill_dead(block, data.statements.len(), &mut live);
+                let uses = Self::terminator_uses(&data.terminator.kind)
+                    .into_iter()
+                    .filter(holding);
+                // A return reads its value before the frame's storage ends;
+                // any other terminator runs after storage ending before it.
+                if matches!(data.terminator.kind, TerminatorKind::Return(_)) {
+                    self.kill_dead(block, data.statements.len(), &mut live);
+                    live.extend(uses);
+                } else {
+                    live.extend(uses);
+                    self.kill_dead(block, data.statements.len(), &mut live);
+                }
                 for (index, statement) in data.statements.iter().enumerate().rev() {
                     points[index] = live.clone();
                     let StatementKind::Assign(place, _) = &statement.kind;
@@ -929,6 +1314,13 @@ impl<'a> Checker<'a> {
                 }
                 let created = self.loans[*loan].1.borrow == Borrow::Exclusive;
                 *out.entry(*loan).or_default() |= created && exclusive && activated.contains(loan);
+            }
+        }
+        // Loans lent to a spawned task stay live, held by its closure.
+        for loan in &state[self.lent()] {
+            if !self.is_placeholder(*loan) {
+                let created = self.loans[*loan].1.borrow == Borrow::Exclusive;
+                *out.entry(*loan).or_default() |= created && activated.contains(loan);
             }
         }
         out
@@ -1003,18 +1395,29 @@ impl<'a> Checker<'a> {
             Operand::Move(place) => (place, Access::Write, "moving"),
             Operand::Constant(..) => return Ok(()),
         };
-        // Using a reference is an access through it.
+        // Using a reference is an access through it, and passing an
+        // exclusive one on lets the receiver write through it. A copy
+        // temporary is the reference it copies.
+        let local = self
+            .aliases
+            .get(&place.local)
+            .copied()
+            .unwrap_or(place.local);
         let mut steps = self.place_steps(place);
-        if steps.is_empty() && matches!(self.body.locals[place.local].ty, Type::Ref(..)) {
+        let mut access = access;
+        if steps.is_empty() && matches!(self.body.locals[local].ty, Type::Ref(..)) {
             steps.push(PathStep::Deref);
+            if matches!(self.body.locals[local].ty, Type::Ref(RefKind::Exclusive, _)) {
+                access = Access::Write;
+            }
         }
-        self.conflict(live, place.local, &steps, access, what)
+        self.conflict(live, local, &steps, access, what)
     }
 
     fn run(&self) -> Result<(), Rejection> {
         // Without a loan in the body nothing can conflict: placeholders
         // never do, and neither a result nor a suspension can hold one.
-        if self.info.loans.is_empty() {
+        if self.placeholders == 0 {
             return Ok(());
         }
         // Only an access to a local some loan is taken on can conflict.
@@ -1065,7 +1468,13 @@ impl<'a> Checker<'a> {
                             .into_iter()
                             .flatten(),
                     )
-                    .any(|local| loaned.contains(local))
+                    .any(|local| {
+                        loaned.contains(local)
+                            || self
+                                .aliases
+                                .get(local)
+                                .is_some_and(|root| loaned.contains(root))
+                    })
                     || self.loan_at.contains_key(&(block, index));
                 if !touched {
                     self.transfer_statement((block, index), statement, &mut state);
@@ -1101,13 +1510,18 @@ impl<'a> Checker<'a> {
                         } else {
                             Access::Read
                         };
-                        // A pattern's other bindings are to distinct positions.
+                        // A pattern's other bindings, the other side of a
+                        // split, and elements proved at other indices are
+                        // distinct positions.
                         let mut live = live.clone();
                         for group in &self.info.siblings {
                             if group.contains(&(block, index)) {
                                 live.retain(|other, _| !group.contains(&self.loans[*other].0));
                             }
                         }
+                        live.retain(|other, _| {
+                            !self.distinct_elements(id, *other) && !self.is_ancestor(*other, id)
+                        });
                         self.conflict(
                             &live,
                             loan.path.local,
@@ -1115,20 +1529,54 @@ impl<'a> Checker<'a> {
                             access,
                             "borrowing",
                         )?;
-                    } else {
+                    } else if let Rvalue::FnValue { captures, .. } = rvalue {
+                        // Address captures are loans, checked below.
+                        for capture in captures {
+                            if let Capture::Value(operand) = capture {
+                                self.operand_access(&live, operand)?;
+                            }
+                        }
+                    } else if !self.aliases.contains_key(&place.local) {
+                        // Copying a reference into a copy temporary is not
+                        // an access: using the temporary is.
                         for operand in rvalue_operands(rvalue) {
                             self.operand_access(&live, &operand)?;
                         }
                     }
                     // A write through a reference is a write to its referent:
-                    // it conflicts with a live reborrow of the reference.
+                    // it conflicts with a live reborrow of the reference,
+                    // also through a copy temporary of it.
+                    let written = if place.deref {
+                        self.aliases
+                            .get(&place.local)
+                            .copied()
+                            .unwrap_or(place.local)
+                    } else {
+                        place.local
+                    };
                     self.conflict(
                         &live,
-                        place.local,
+                        written,
                         &self.place_steps(place),
                         Access::Write,
                         "writing",
                     )?;
+                    // A statement's implicit loans: a closure's address
+                    // captures and reborrowing copies. Closures may share a
+                    // scalar cell: cell loans never conflict with each other.
+                    for loan in self.captures_at.get(&(block, index)).into_iter().flatten() {
+                        let path = &self.loans[*loan].1.path;
+                        let access = if self.loans[*loan].1.borrow == Borrow::Exclusive {
+                            Access::Write
+                        } else {
+                            Access::Read
+                        };
+                        let mut live = live.clone();
+                        if self.cells.contains(loan) {
+                            live.retain(|other, _| !self.cells.contains(other));
+                        }
+                        self.conflict(&live, path.local, &path.steps, access, "borrowing")?;
+                    }
                     Ok(())
                 };
                 check().map_err(|e| e.at(name, statement.span))?;
@@ -1156,11 +1604,86 @@ impl<'a> Checker<'a> {
             let check = || -> Result<(), Rejection> {
                 match &data.terminator.kind {
                     TerminatorKind::Call { callee, args, .. } => {
+                        // The arguments are read together: each is checked
+                        // against what the others hold too (`both(&r, r)`
+                        // moves `r` while the first argument borrows it).
+                        let mut before = holders.clone();
+                        before.extend(Self::terminator_uses(&data.terminator.kind));
+                        let live_before = self.live_loans(&state, &before);
+                        let without = |operand: &Operand| {
+                            let own = self.carried(&state, operand);
+                            live_before
+                                .iter()
+                                .filter(|(loan, _)| !own.contains(loan))
+                                .map(|(loan, exclusive)| (*loan, *exclusive))
+                                .collect::<BTreeMap<_, _>>()
+                        };
                         for arg in args {
-                            self.operand_access(&live, arg)?;
+                            self.operand_access(&without(arg), arg)?;
+                        }
+                        // One exclusive reference passed twice is two
+                        // aliasing exclusive borrows (`swap(r, r)`).
+                        let mut passed = BTreeSet::new();
+                        for arg in args {
+                            let (Operand::Copy(place) | Operand::Move(place)) = arg else {
+                                continue;
+                            };
+                            if place.deref || place.field.is_some() {
+                                continue;
+                            }
+                            let root = self
+                                .aliases
+                                .get(&place.local)
+                                .copied()
+                                .unwrap_or(place.local);
+                            if matches!(self.body.locals[root].ty, Type::Ref(RefKind::Exclusive, _))
+                                && !passed.insert(root)
+                            {
+                                return Err(Rejection::new(
+                                    format!("passing _{root} twice"),
+                                    "cannot pass one exclusive reference twice to the same call: the two borrows would alias",
+                                ));
+                            }
                         }
                         if let Callee::Indirect(function) = callee {
-                            self.operand_access(&live, function)?;
+                            self.operand_access(&without(function), function)?;
+                        }
+                        // A two-phase loan activates here: using it is a
+                        // write to its place, so no other argument may hold
+                        // a loan overlapping it (`take(&mut p, &p)`).
+                        let operands = args.iter().chain(match callee {
+                            Callee::Indirect(function) => Some(function),
+                            _ => None,
+                        });
+                        for operand in operands {
+                            let carried = self.carried(&state, operand);
+                            let others = live_before
+                                .iter()
+                                .filter(|(loan, _)| !carried.contains(loan))
+                                .map(|(loan, exclusive)| (*loan, *exclusive))
+                                .collect::<BTreeMap<_, _>>();
+                            for loan in &carried {
+                                if self.is_placeholder(*loan)
+                                    || self.loans[*loan].1.borrow != Borrow::Exclusive
+                                    || state[self.activated()].contains(loan)
+                                {
+                                    continue;
+                                }
+                                let path = &self.loans[*loan].1.path;
+                                let mut others = others.clone();
+                                others.retain(|other, _| {
+                                    !self.distinct_elements(*loan, *other)
+                                        && !self.is_ancestor(*other, *loan)
+                                        && !self.is_ancestor(*loan, *other)
+                                });
+                                self.conflict(
+                                    &others,
+                                    path.local,
+                                    &path.steps,
+                                    Access::Write,
+                                    "borrowing",
+                                )?;
+                            }
                         }
                     }
                     TerminatorKind::Drop { place, .. } if !place.deref => {
@@ -1416,10 +1939,15 @@ mod tests {
                 statements.push((0, write(array)));
             }
             statements.extend([(4, copy(2)), (4, copy(3))]);
+            // The builder records one split's sides as siblings.
+            let info = CheckInfo {
+                siblings: vec![BTreeSet::from([(0, 1), (0, 2)])],
+                ..CheckInfo::default()
+            };
             Test {
                 locals: vec![array, exclusive, exclusive, exclusive, Type::I64],
                 blocks: vec![(statements, done())],
-                info: CheckInfo::default(),
+                info,
             }
             .loan(0, 0, Borrow::Exclusive, path(0, vec![whole()]))
             .loan(

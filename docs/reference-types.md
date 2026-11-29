@@ -402,6 +402,76 @@ disjointness from facts, universal checks for borrows stored through
 parameters, and R4 for elided results. These go with FND-REF-CLEANUP, which
 needs the new checker to reject everything the old loan rules reject.
 
+### As built: BORROWCK, first part (the oracle)
+
+FND-BORROWCK replaces the ancestry walk of `ownership.rs`. Its local
+loan-conflict and escape rules (about 35 sites) now go through
+`local_loan_rule`. With `KUSH_OLD_LOANS=soft` they report nothing, so the
+loan-set checker decides alone. Two measurements compare the two checkers:
+- `scripts/borrowck-oracle.py` extracts the 1395 programs that `rejects(..)`
+  calls check and lists those accepted in soft mode.
+- The whole suite in soft mode also covers the other ways tests reject.
+
+The first measurement showed 150 soft-mode test failures. 86 were only
+wording, and 46 were programs the loan-set checker accepted. Closing them
+took these changes to `mir::borrowck` and the check MIR:
+- **Paths through temporaries.** A loan path rooted at a temporary assigned
+  once, from a copy of a reference or by a loan (an element address, an
+  autoref), is rewritten onto what it names. Two element references through
+  different copies then meet. A loan never conflicts with a loan it was
+  taken through.
+- **Copies.** Copying a reference into such a temporary is not an access;
+  using the temporary is an access through the reference it copies, also
+  when written through. A copy of an exclusive reference kept in a source
+  local or a closure is a reborrow loan.
+- **Holders.** A loan statement's destination holds its loan whatever its
+  type: an element address is a word-typed temporary.
+- **Activation.** A loan bound to a source local activates every loan the
+  bound value carries. An exclusive loan through an autoref temporary
+  (`&mut v[..]` borrows `v` through `&v`) makes the autoref's loan
+  exclusive. A two-phase loan activated by a call is a write against what
+  the other arguments hold.
+- **Calls.** Passing an exclusive reference on is a write. Each argument is
+  checked against what the others hold (`both(&r, r)`). One exclusive
+  reference passed twice is rejected.
+- **Builtins.** A builtin that returns a container may store a borrow
+  argument in it (`Vec.push(v, &x)`, `[&a]`). One that returns a reference
+  reads it from a receiver. `Vec.clear` and a compiled entry address carry
+  nothing, and `dyn`/union dispatch carries every argument.
+- **Splits and indices.** The two sides of one `split_at_mut` are a sibling
+  group (recorded by the builder) instead of matching bounds, which could
+  name a local that changed. Element places proved distinct by
+  `Function::index_relations` (`CheckInfo::index_places`) do not conflict.
+- **Closures, tasks, writes.**
+  - A closure's address captures are loans, exclusive when it writes them.
+    Capture loans of one cell never conflict.
+  - A spawned task's closure lends its loans until the function returns.
+  - `Box.set` into a box that is not a whole local adds the payload's loans
+    to what holds it.
+- **Ordering.**
+  - The origin dataflow visits every reachable block. Before, a block
+    reached with no loans was skipped.
+  - A block's place-reading value is read before its storage ends.
+  - `drop` of plain data is a move.
+- **Precision.** Origins are per field for records (above).
+
+After these, the whole suite passes in both modes. In soft mode the
+remaining difference is one gap and some relaxations:
+- **Gap: handler state.** A handler closure's captured local, written while
+  the handled body runs (`stateful_handlers::handler_state_stays_borrowed_while_the_body_runs`).
+  The handler frame holds the closure from `HandlerPush` to `HandlerPop`,
+  which the check MIR does not pair yet.
+- **Relaxations: memory-safe programs only the old rules reject.**
+  - A read of a receiver or view while its own call or subview is being
+    built (`pair.0.bump(pair.0.look())`, `&mut s[Slice.get(s, 0)]`). Rust's
+    two-phase borrows accept these.
+  - A write or exclusive use of a parent view inside a subview's bounds,
+    before the child exists (`&mut view[0..consume(view)]`).
+  - An exclusive borrow that ends inside an argument before the next one
+    borrows the owner (`both(if c { f(&mut k, 1) } else { 0 }, &k)`).
+  - `DynArray.pop(a)` of an inline array while a view of `a` is live: `pop`
+    takes a copy, and the view keeps seeing the unchanged original.
+
 ## 6. What falls out
 
 1. **Parent and child.** The ancestry walk is not needed. A child holds its

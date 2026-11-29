@@ -917,6 +917,10 @@ pub(crate) struct CheckInfo {
     /// Loans that one pattern binding creates, to distinct positions of one
     /// value (`[x, ..rest]`): they never conflict with each other.
     pub siblings: Vec<std::collections::BTreeSet<(BlockId, usize)>>,
+    /// The checker's element-place identity of each element-address loan
+    /// (`ExprKind::PlaceIndex::id`): two elements whose identities
+    /// `Function::index_relations` relates are at distinct indices.
+    pub index_places: std::collections::BTreeMap<(BlockId, usize), usize>,
 }
 
 /// A loan: its kind and the storage it borrows.
@@ -950,8 +954,8 @@ pub(crate) enum PathStep {
     /// One element at a constant index.
     ConstIndex(i64),
     /// A range of elements (a view), `start..end` (`None`: the whole side).
-    /// It overlaps every element, except a range that ends exactly where
-    /// another starts, as the two halves of `Slice.split_at_mut` do.
+    /// It overlaps every element and range; the two sides of one
+    /// `Slice.split_at_mut` are siblings instead (`CheckInfo::siblings`).
     Subrange {
         start: Option<Operand>,
         end: Option<Operand>,
