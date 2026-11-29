@@ -1133,7 +1133,51 @@ impl Facts {
         span: Span,
         obligation: &str,
     ) -> Option<Vec<Certificate>> {
-        if goal.len() == 1 && self.clauses.is_empty() {
+        if let Some(found) = self.certify_with(goal, span, obligation, &[]) {
+            return Some(found);
+        }
+        // A remainder's sign follows its base's (truncated `%`): try again
+        // with those facts, which cost case splits, only where they can help.
+        let signs = self.remainder_signs(goal);
+        if signs.is_empty() {
+            return None;
+        }
+        self.certify_with(goal, span, obligation, &signs)
+    }
+    /// For each remainder term of `goal` or of the facts, the clauses
+    /// `base <= -1 || base % k >= 0` and `base >= 1 || base % k <= 0`.
+    fn remainder_signs(&self, goal: &Dnf) -> Vec<Dnf> {
+        let mut terms = BTreeSet::new();
+        for constraint in goal
+            .iter()
+            .flatten()
+            .chain(self.known.iter())
+            .chain(self.clauses.iter().flatten().flatten())
+        {
+            terms.extend(constraint.coefficients.keys().copied());
+        }
+        let single = |term: Term, coefficient: i128, bound: i128| Constraint {
+            coefficients: BTreeMap::from([(term, coefficient)]),
+            bound,
+        };
+        let mut out = Vec::new();
+        for term in terms {
+            if let Term::Rem(id) = term {
+                let base = rem_of(id).0;
+                out.push(vec![vec![single(base, 1, -1)], vec![single(term, -1, 0)]]);
+                out.push(vec![vec![single(base, -1, -1)], vec![single(term, 1, 0)]]);
+            }
+        }
+        out
+    }
+    fn certify_with(
+        &self,
+        goal: &Dnf,
+        span: Span,
+        obligation: &str,
+        extra: &[Dnf],
+    ) -> Option<Vec<Certificate>> {
+        if goal.len() == 1 && self.clauses.is_empty() && extra.is_empty() {
             let mut out = Vec::new();
             for constraint in &goal[0] {
                 let proof = self.prove(constraint)?;
@@ -1151,7 +1195,9 @@ impl Facts {
             return Some(out);
         }
         let hypotheses = self.snapshot_formula(goal);
-        let mut available = self.clauses.clone();
+        let mut clauses = self.clauses.clone();
+        clauses.extend(extra.iter().cloned());
+        let mut available = clauses.clone();
         available.extend(negated_goal(goal)?);
         let mut budget = MAX_CASE_NODES;
         let proof = search_cases(&hypotheses, &available, &mut budget)?;
@@ -1164,7 +1210,7 @@ impl Facts {
             },
             proof,
             hypotheses,
-            clauses: self.clauses.clone(),
+            clauses,
             goal_formula: Some(goal.clone()),
             ranges: Vec::new(),
         })])

@@ -14,8 +14,12 @@ A proposition `{ ... }` is a combination (`&&`, `||`, `!`, `!=`) of linear
 integer comparisons over locals, parameters, constants, `Bytes.len(x)` /
 `Slice.len(x)` / `Vec.len(x)`, record field paths and enum tests.
 
-- **Remainders:** `x % k` for a constant `k > 0` is a value the solver knows
-  only by its range. `%` is truncated, so the range is `-(k-1) ..= k-1`.
+- **Remainders:** `x % k` for a constant `k > 0` is a value the solver
+  knows by its range and sign. `%` is truncated, so:
+  - the range is `-(k-1) ..= k-1`;
+  - the remainder is `>= 0` when `x >= 0`, and `<= 0` when `x <= 0`.
+
+  So `if a >= 0 { slot(a % 8, _) }` proves `0 <= a % 8 < 8`.
 - **Products:** `x * y` of two values is a term the solver tracks, and an
   erased precondition may mention one. The solver knows its range when both
   factors have a bounded type (`u8 * u8` is `0 ..= 65025`); anything more

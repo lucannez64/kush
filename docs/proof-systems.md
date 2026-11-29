@@ -71,7 +71,8 @@ conditions, early exits, earlier `ensures` and erased parameters.
 | --- | --- |
 | `a * a >= 0` from `0 <= a <= 100` | "cannot prove": products of variables are outside the solver; cite `std.integers.sq_nonneg` (PROOF-LEMMAS) |
 | `a % 8 < 8` | proved: `a % k` has the range `-(k-1) ..= k-1` (PROOF-LEMMAS-REM) |
-| `0 <= a % 8` from `a >= 0` | "cannot prove": the solver knows the range of `a % 8`, not its sign; `/` is outside the fragment |
+| `0 <= a % 8` from `a >= 0` | proved: a remainder has the sign of its base (two clauses, tried only when the proof fails without them) |
+| `a / 8 >= 0` from `a >= 0` | "cannot prove": `/` is outside the fragment |
 | `a & 7 < 8` | proved (masks with a constant are special-cased) |
 | anything needing induction, quantifiers, or a lemma about a user function | not expressible |
 | a fact about a `&mut` parameter in `ensures` | rejected |
@@ -210,7 +211,11 @@ facts are proved and where certificates are checked.
      - In kernel statements it is `rem(x, k)`. `std.integers.rem` computes
        the truncated remainder (a remainder state machine over `Nat`), and
        its range is a hypothesis of the statement, like an `i64`'s.
-     - Proving that range in the kernel, rather than assuming it, belongs
+     - Its sign follows its base's. When a proof fails without them,
+       `certify` retries with the clauses `base <= -1 || base % k >= 0` and
+       `base >= 1 || base % k <= 0`, which the certificate then carries.
+     - Proving that range and sign in the kernel, rather than assuming them,
+       belongs
        with FND-PROOF-TRUST.
    - *Combining with facts* (PROOF-LEMMAS-FACTS, `crate::lemmas`):
      - A product is a solver term, `Mul(a, b)`, with the product of its

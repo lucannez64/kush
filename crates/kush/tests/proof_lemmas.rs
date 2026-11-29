@@ -239,6 +239,34 @@ fn a_remainder_has_only_its_range() {
 }
 
 #[test]
+fn a_remainder_has_the_sign_of_its_base() {
+    let source = r#"
+        fn slot(i: i64, erased p: { 0 <= i && i < 8 }) -> i64 ! {} { i }
+        fn down(i: i64, erased p: { i <= 0 && i > -8 }) -> i64 ! {} { i }
+        fn pick(a: i64) -> i64 ! {} {
+            if a >= 0 { slot(a % 8, _) } else { down(a % 8, _) }
+        }
+        fn main() -> i64 ! {} { pick(29) * 10 + pick(-13) }
+    "#;
+    // 29 % 8 = 5 and -13 % 8 = -5.
+    assert_eq!(value(source), 45);
+    let program = check(source).unwrap();
+    assert!(kush::refinement_kernel::check_statements(program.certificates()).unwrap() >= 2);
+}
+
+#[test]
+fn a_remainder_sign_needs_its_base_sign() {
+    rejects(
+        r#"
+        fn slot(i: i64, erased p: { 0 <= i && i < 8 }) -> i64 ! {} { i }
+        fn pick(a: i64) -> i64 ! {} { slot(a % 8, _) }
+        fn main() -> i64 ! {} { pick(3) }
+    "#,
+        "cannot prove",
+    );
+}
+
+#[test]
 fn remainder_statements_check_in_the_kernel() {
     let program = check(REMAINDERS).unwrap();
     let certificates = program.certificates();
