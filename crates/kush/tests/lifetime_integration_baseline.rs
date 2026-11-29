@@ -73,18 +73,21 @@ fn shared_copy_loan_ends_after_the_last_surviving_view_use() {
 }
 
 #[test]
-fn shared_derived_view_keeps_its_parent_binding_live() {
-    let error = check(
+fn a_shared_parent_view_can_be_dropped_while_its_child_lives() {
+    // R3a (docs/reference-types.md section 9): a view owns nothing, so
+    // dropping it is not an access. The child keeps the owner's loan.
+    let program = check(
         r#"fn main()->i64 ! {} {
         let data:[i64;2]=[40,2];let parent=&data[..];let child=parent;
         drop(parent);Slice.get(child,0)
     }"#,
     )
-    .unwrap_err();
-    assert!(
-        error
-            .message
-            .contains("cannot move or drop an owner or view"),
-        "{error:?}"
+    .unwrap();
+    assert_eq!(program.evaluate(&mut Vec::new()).unwrap(), 40);
+    rejects(
+        r#"fn main()->i64 ! {} {
+        let mut data:[i64;2]=[40,2];let parent=&data[..];let child=parent;
+        drop(parent);data=[9,9];Slice.get(child,0)
+    }"#,
     );
 }

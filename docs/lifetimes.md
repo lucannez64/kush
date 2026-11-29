@@ -580,14 +580,19 @@ stops loaning its owner.
 The analysis is intentionally conservative at boundaries it cannot model
 precisely: an unreachable or terminating branch may keep a loan live, and a
 view captured in a complex nested expression remains live through that
-expression. Slice views are single-assignment: rebinding a view local is
-rejected, so its checked ancestry is fixed at its `let`. Holding a loan longer
-only rejects programs; it never permits an owner move while a view is live.
+expression. A `let mut` view or reference local can be rebound (R3b of
+`docs/reference-types.md`, since FND-BORROWCK-SWITCH): from the assignment on,
+it borrows its new storage, and the loan-set checker (`mir::borrowck`) rejects
+a use after that storage ends. Holding a loan longer only rejects programs; it
+never permits an owner move while a view is live.
 
 Moving, dropping, replacing, or passing an owner by value while a view is live is
 rejected. Reading an owner through a new shared borrow is allowed while only
-shared views exist. A child cannot be used after its owner or ancestor is moved
-or dropped, because such a move or drop is itself rejected while the child lives.
+shared views exist. A child cannot be used after its owner or an exclusive
+ancestor is moved or dropped, because such a move or drop is itself rejected
+while the child lives. A shared ancestor view or reference owns nothing, so it
+may be dropped while a child derived from it lives (R3a): the child keeps the
+owner's loan.
 
 Last-use release does not end a loan while an evaluated argument still holds the
 view. Slice arguments retain shared or exclusive loans through all later

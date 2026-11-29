@@ -4843,45 +4843,7 @@ impl Checker<'_> {
                 .unwrap_or_default();
             self.acquire_record(slot, provenance, splits);
         } else if self.locals[slot].ty.is_ref() {
-            // A stored reference is a lexical capability over its source
-            // storage. It owns nothing at runtime: the one-word pointer is the
-            // checked runtime value. The lifetime is the source's declared
-            // lifetime when the reference came from a parameter or a call
-            // result, and a frame-local identity otherwise so an escape remains
-            // a checked dangling-borrow error.
-            let loan = self.view_loan(expr);
-            let origins = if loan.origins.is_empty() {
-                self.view_origins(expr)
-            } else {
-                loan.origins.clone()
-            };
-            if origins.is_empty() {
-                return Err(Diagnostic::new(
-                    expr.span,
-                    "cannot bind this reference: the storage it borrows cannot be tracked through this expression (for example a 'break' value); create the reference where it is used",
-                ));
-            }
-            let lifetime = loan
-                .lifetime
-                .clone()
-                .or_else(|| Some(self.anonymous_lifetime(&origins)));
-            let mutable = matches!(
-                self.locals[slot].ty,
-                Type::Ref(RefKind::Exclusive, Pointee::Value(_))
-            );
-            let field = loan.field.clone();
-            // An element reference into one side of a checked split keeps
-            // that side's label, so references into opposite sides coexist.
-            let splits = self.split_labels(expr);
-            self.acquire_view(slot, mutable, origins, splits, lifetime.clone(), field);
-            self.reference_lifetimes[slot] = lifetime;
-            if self.referent(self.locals[slot].ty).is_some_and(|referent| {
-                self.is_carrier_type(referent)
-                    || container_carries_borrow(self.enums, self.pointees, referent)
-            }) {
-                self.record_sources[slot] =
-                    Some(stripped_provenance(self.container_provenance(expr)));
-            }
+            self.acquire_reference(slot, expr)?;
         } else if let Some(provenance) = self.task_results.get(&site_pointer).cloned() {
             // A child task's borrowed-record result is still loaned to the
             // scope; the handle carries the provenance until Task.join
@@ -4915,6 +4877,49 @@ impl Checker<'_> {
         self.bound(slot);
         Ok(())
     }
+    /// Bind or rebind a stored reference local to the reference `expr`.
+    fn acquire_reference(&mut self, slot: usize, expr: &Expr) -> Result<()> {
+        // A stored reference is a lexical capability over its source
+        // storage. It owns nothing at runtime: the one-word pointer is the
+        // checked runtime value. The lifetime is the source's declared
+        // lifetime when the reference came from a parameter or a call
+        // result, and a frame-local identity otherwise so an escape remains
+        // a checked dangling-borrow error.
+        let loan = self.view_loan(expr);
+        let origins = if loan.origins.is_empty() {
+            self.view_origins(expr)
+        } else {
+            loan.origins.clone()
+        };
+        if origins.is_empty() {
+            return Err(Diagnostic::new(
+                expr.span,
+                "cannot bind this reference: the storage it borrows cannot be tracked through this expression (for example a 'break' value); create the reference where it is used",
+            ));
+        }
+        let lifetime = loan
+            .lifetime
+            .clone()
+            .or_else(|| Some(self.anonymous_lifetime(&origins)));
+        let mutable = matches!(
+            self.locals[slot].ty,
+            Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+        );
+        let field = loan.field.clone();
+        // An element reference into one side of a checked split keeps
+        // that side's label, so references into opposite sides coexist.
+        let splits = self.split_labels(expr);
+        self.acquire_view(slot, mutable, origins, splits, lifetime.clone(), field);
+        self.reference_lifetimes[slot] = lifetime;
+        if self.referent(self.locals[slot].ty).is_some_and(|referent| {
+            self.is_carrier_type(referent)
+                || container_carries_borrow(self.enums, self.pointees, referent)
+        }) {
+            self.record_sources[slot] = Some(stripped_provenance(self.container_provenance(expr)));
+        }
+        Ok(())
+    }
+
     /// Check one direct local borrow after its storage is available.
     fn check_local_borrow(
         &mut self,
@@ -5322,8 +5327,12 @@ impl Checker<'_> {
             if !self.available[*slot] {
                 continue;
             }
+            // R3b: an outer view or reference rebound here to block-local
+            // storage escapes only if it is used after the block; the
+            // loan-set checker rejects that where the storage ends.
             let escapes = self.view_sources.iter().enumerate().any(|(view, sources)| {
                 !slots.contains(&view)
+                    && !matches!(self.locals[view].ty, Type::Ref(..))
                     && self.locals[view].span.start < block_start
                     && self.available[view]
                     && sources
@@ -5857,8 +5866,16 @@ impl Checker<'_> {
                         "linear values cannot be dropped; consume them by matching or passing them on",
                     ));
                 }
+                // R3a: a shared view owns nothing, so dropping it is not an
+                // access; a child derived from it keeps the owner's loan, which
+                // the loan-set checker tracks.
+                let shared_view = |slot: &usize| {
+                    matches!(self.locals[*slot].ty, Type::Ref(RefKind::Shared, _))
+                        && self.is_local_view(*slot)
+                };
                 if let ExprKind::Local(slot) | ExprKind::Peek(slot) | ExprKind::Move(slot) =
                     &value.kind
+                    && !shared_view(slot)
                     && (self.shared_record_loans.contains(slot)
                         || self.exclusive_loans.contains(slot)
                         || self.any_loan_at(*slot, expr_ptr)
@@ -6089,6 +6106,9 @@ impl Checker<'_> {
                         .reduce(|left, right| intersect_splits(&left, &right))
                         .unwrap_or_default();
                     self.acquire_record(slot, provenance, splits);
+                } else if self.locals[slot].ty.is_ref() {
+                    // R3b: a `let mut` reference is rebound to a new one.
+                    self.acquire_reference(slot, value)?;
                 }
                 self.available[slot] = true;
                 self.moved_at[slot] = None;

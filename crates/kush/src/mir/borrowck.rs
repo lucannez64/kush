@@ -24,8 +24,13 @@
 //!   - so is a loan of a suspendable body's local that is live across one
 //!     of its suspension points.
 //!
-//! In this step it runs in shadow mode (`KUSH_BORROWCK=shadow`): after the
-//! tree checker has accepted a program, a rejection here is a disagreement.
+//! - **Writes through a reference** add what they store to every local the
+//!   reference may point into, and to the reference itself.
+//!
+//! Since FND-BORROWCK-SWITCH it decides: it runs on every program the tree
+//! checker accepted, and its rejection is a compile error. The tree
+//! checker's loan rules still run, except the R3 relaxations, until
+//! FND-REF-CLEANUP deletes them.
 use super::drop_flags::rvalue_operands;
 use super::*;
 use crate::executable::{Pointee, RefKind};
@@ -33,6 +38,52 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// A loan: one of the body's loan statements, or a parameter's placeholder.
 type LoanId = usize;
+
+/// The origins at one point, indexed by local (and by `Checker::activated`
+/// for the activated loans). Only the locals that can hold a borrow have a
+/// set; the others read as empty, and writes to them are dropped, so a large
+/// body's many scalar temporaries cost nothing per block.
+///
+/// A record local can also have one set per field (`parts`), when its value
+/// was built field by field, copied, or structurally coerced. A field read
+/// then carries only that field's loans, so a coercion that drops a field
+/// releases its loans. The whole set stays the union of the parts, and any
+/// other change to it drops them.
+#[derive(Clone)]
+struct State<'s> {
+    slot: &'s [usize],
+    sets: Vec<BTreeSet<LoanId>>,
+    parts: BTreeMap<LocalId, Vec<BTreeSet<LoanId>>>,
+}
+
+/// `State::slot` of a local that holds no borrow.
+const NO_SLOT: usize = usize::MAX;
+static EMPTY: BTreeSet<LoanId> = BTreeSet::new();
+
+impl std::ops::Index<LocalId> for State<'_> {
+    type Output = BTreeSet<LoanId>;
+    fn index(&self, local: LocalId) -> &BTreeSet<LoanId> {
+        match self.slot[local] {
+            NO_SLOT => &EMPTY,
+            slot => &self.sets[slot],
+        }
+    }
+}
+
+impl std::ops::IndexMut<LocalId> for State<'_> {
+    fn index_mut(&mut self, local: LocalId) -> &mut BTreeSet<LoanId> {
+        self.parts.remove(&local);
+        match self.slot[local] {
+            // The last set is a sink for writes to a local without a slot.
+            NO_SLOT => {
+                let sink = self.sets.len() - 1;
+                self.sets[sink].clear();
+                &mut self.sets[sink]
+            }
+            slot => &mut self.sets[slot],
+        }
+    }
+}
 
 struct Checker<'a> {
     program: &'a Executable,
@@ -45,6 +96,8 @@ struct Checker<'a> {
     borrowing: Vec<bool>,
     /// The loans each local is assigned by a loan statement.
     created_by: BTreeMap<LocalId, BTreeSet<LoanId>>,
+    /// Each local's set in a [`State`], then the activated loans' set.
+    slot: Vec<usize>,
 }
 
 fn loan_at_destination(
@@ -61,10 +114,70 @@ fn loan_at_destination(
     out
 }
 
+/// Why a function's loans are rejected: the access, where it is, and the
+/// loan it conflicts with.
+pub(crate) struct Rejection {
+    /// In check-MIR terms (`_N` locals, `bbN[i]` positions), for tests.
+    pub reason: String,
+    /// In source terms, for the diagnostic.
+    pub message: String,
+    pub span: Span,
+    loan: Option<LoanId>,
+}
+
+impl Rejection {
+    fn new(reason: String, message: impl Into<String>) -> Self {
+        Rejection {
+            reason,
+            message: message.into(),
+            span: Span::default(),
+            loan: None,
+        }
+    }
+
+    fn at(mut self, name: &str, span: Span) -> Self {
+        self.reason = format!("fn {name}: {}", self.reason);
+        if self.span == Span::default() {
+            self.span = span;
+        }
+        self
+    }
+}
+
 /// Check one function's check MIR.
 pub(crate) fn check(program: &Executable, index: usize) -> Result<(), String> {
     let (body, info) = super::build::build_check(program, index)?;
-    Checker::new(program, &body, &info).run()
+    Checker::new(program, &body, &info)
+        .run()
+        .map_err(|rejection| rejection.reason)
+}
+
+/// Check one function as the deciding borrow checker (FND-BORROWCK-SWITCH):
+/// a rejection is a compile error at the conflicting access, with a note
+/// where the loan was taken.
+pub(crate) fn decide(program: &Executable, index: usize) -> Result<(), crate::Diagnostic> {
+    let function = &program.functions[index];
+    let (body, info) = super::build::build_check(program, index).map_err(|reason| {
+        crate::Diagnostic::new(
+            function.span,
+            format!(
+                "internal error: the check MIR of fn {} does not build: {reason}",
+                function.name
+            ),
+        )
+    })?;
+    let checker = Checker::new(program, &body, &info);
+    let Err(rejection) = checker.run() else {
+        return Ok(());
+    };
+    let mut diagnostic = crate::Diagnostic::new(rejection.span, rejection.message);
+    if let Some(loan) = rejection.loan
+        && let Some(((block, index), _)) = checker.loans.get(loan)
+        && let Some(statement) = body.blocks[*block].statements.get(*index)
+    {
+        diagnostic = diagnostic.with_note(statement.span, "the loan is taken here");
+    }
+    Err(diagnostic)
 }
 
 fn holds_borrow(program: &Executable, ty: Type, seen: &mut Vec<Type>) -> bool {
@@ -182,7 +295,20 @@ impl<'a> Checker<'a> {
             .locals
             .iter()
             .map(|local| holds_borrow(program, local.ty, &mut Vec::new()))
-            .collect();
+            .collect::<Vec<_>>();
+        let mut slots = 0;
+        let mut slot = borrowing
+            .iter()
+            .map(|holds| {
+                if *holds {
+                    slots += 1;
+                    slots - 1
+                } else {
+                    NO_SLOT
+                }
+            })
+            .collect::<Vec<_>>();
+        slot.push(slots);
         Checker {
             program,
             body,
@@ -192,6 +318,86 @@ impl<'a> Checker<'a> {
             loans,
             loan_at,
             borrowing,
+            slot,
+        }
+    }
+
+    /// A state with no loans: a set per borrowing local, the activated
+    /// loans, and the sink.
+    fn empty_state(&self) -> State<'_> {
+        let sets = self.slot.last().map_or(0, |activated| activated + 2);
+        State {
+            slot: &self.slot,
+            sets: vec![BTreeSet::new(); sets],
+            parts: BTreeMap::new(),
+        }
+    }
+
+    /// The word range of each field of a one-variant record type.
+    fn record_fields(&self, ty: Type) -> Option<Vec<(usize, usize)>> {
+        let id = ty.layout()?;
+        let record = &self.program.enums[id];
+        let [variant] = record.variants.as_slice() else {
+            return None;
+        };
+        let mut offset = record.tag_words();
+        Some(
+            variant
+                .fields
+                .iter()
+                .map(|field| {
+                    let words = self.program.width(*field);
+                    offset += words;
+                    (offset - words, words)
+                })
+                .collect(),
+        )
+    }
+
+    /// The per-field loans an assignment of `rvalue` gives a record local
+    /// of type `ty`, when they are known.
+    fn rvalue_parts(
+        &self,
+        state: &State,
+        rvalue: &Rvalue,
+        ty: Type,
+    ) -> Option<Vec<BTreeSet<LoanId>>> {
+        let fields = self.record_fields(ty)?;
+        let whole = |operand: &Operand| match operand {
+            Operand::Copy(place) | Operand::Move(place)
+                if !place.deref && place.field.is_none() =>
+            {
+                Some(place.local)
+            }
+            _ => None,
+        };
+        match rvalue {
+            Rvalue::Aggregate(_, 0, operands) if operands.len() == fields.len() => Some(
+                operands
+                    .iter()
+                    .map(|operand| self.carried(state, operand))
+                    .collect(),
+            ),
+            Rvalue::Use(operand) => {
+                let source = whole(operand)?;
+                (self.body.locals[source].ty == ty)
+                    .then(|| state.parts.get(&source).cloned())
+                    .flatten()
+            }
+            Rvalue::Coerce(operand, index) => {
+                let source = state.parts.get(&whole(operand)?)?;
+                let (_, crate::executable::Coercion::Struct { kept, .. }) =
+                    self.body.coercions.0.get(*index)?
+                else {
+                    return None;
+                };
+                let mut out = vec![BTreeSet::new(); fields.len()];
+                for (target, source_field, _) in kept {
+                    *out.get_mut(*target)? = source.get(*source_field)?.clone();
+                }
+                Some(out)
+            }
+            _ => None,
         }
     }
 
@@ -223,13 +429,30 @@ impl<'a> Checker<'a> {
     }
 
     /// The loans an operand's value may carry.
-    fn carried(&self, state: &[BTreeSet<LoanId>], operand: &Operand) -> BTreeSet<LoanId> {
+    fn carried(&self, state: &State, operand: &Operand) -> BTreeSet<LoanId> {
         match operand {
             // A part read out of a value (`(*r).x`) carries loans only when
             // the part itself can hold a borrow.
             Operand::Copy(place) | Operand::Move(place) => match place.field {
                 Some(field) if !holds_borrow(self.program, field.ty, &mut Vec::new()) => {
                     BTreeSet::new()
+                }
+                // A field of a record whose fields' loans are known carries
+                // the loans of the fields it overlaps.
+                Some(field)
+                    if !place.deref
+                        && let Some(parts) = state.parts.get(&place.local)
+                        && let Some(fields) =
+                            self.record_fields(self.body.locals[place.local].ty)
+                        && fields.len() == parts.len() =>
+                {
+                    let end = field.offset + self.program.width(field.ty);
+                    fields
+                        .iter()
+                        .zip(parts)
+                        .filter(|((start, words), _)| *start < end && field.offset < start + words)
+                        .flat_map(|(_, loans)| loans.iter().copied())
+                        .collect()
                 }
                 // A value read through a reference is a copy of what the
                 // referent holds: it carries the referent's loans, not the
@@ -248,12 +471,7 @@ impl<'a> Checker<'a> {
     }
 
     /// The loans a call's result may carry.
-    fn call_result(
-        &self,
-        state: &[BTreeSet<LoanId>],
-        callee: &Callee,
-        args: &[Operand],
-    ) -> BTreeSet<LoanId> {
+    fn call_result(&self, state: &State, callee: &Callee, args: &[Operand]) -> BTreeSet<LoanId> {
         let mut out = BTreeSet::new();
         if let Callee::Indirect(function) = callee {
             out.extend(self.carried(state, function));
@@ -352,7 +570,7 @@ impl<'a> Checker<'a> {
         &self,
         position: (BlockId, usize),
         statement: &Statement,
-        state: &mut [BTreeSet<LoanId>],
+        state: &mut State,
     ) {
         let StatementKind::Assign(place, rvalue) = &statement.kind;
         // Two-phase borrows: an exclusive loan acts shared until a value
@@ -412,14 +630,66 @@ impl<'a> Checker<'a> {
                 .flat_map(|operand| self.carried(state, operand))
                 .collect()
         };
+        // A write through a reference stores into its referent: every local
+        // the reference may point into now also holds what was written.
+        if place.deref {
+            for referent in self.referents(state, place.local) {
+                state[referent].extend(incoming.iter().copied());
+            }
+        }
         if place.deref || place.field.is_some() {
             state[place.local].extend(incoming);
+        } else if !self.loan_at.contains_key(&position)
+            && let Some(parts) = self.rvalue_parts(state, rvalue, self.body.locals[place.local].ty)
+        {
+            // A coercion's result holds only the loans of the fields it
+            // keeps.
+            state[place.local] = parts.iter().flatten().copied().collect();
+            state.parts.insert(place.local, parts);
         } else {
             state[place.local] = incoming;
         }
     }
 
-    fn transfer_terminator(&self, block: BlockId, state: &mut [BTreeSet<LoanId>]) {
+    /// The locals a reference may point into: the roots of its loans that
+    /// can hold a borrow themselves.
+    fn referents(&self, state: &State, reference: LocalId) -> BTreeSet<LocalId> {
+        state[reference]
+            .iter()
+            .filter(|loan| !self.is_placeholder(**loan))
+            .map(|loan| self.loans[*loan].1.path.local)
+            .filter(|root| self.borrowing[*root])
+            .collect()
+    }
+
+    /// The arguments a call may store borrows through: exclusive references
+    /// whose referent can hold one (`Slice.set(view, i, &x)` on `&mut [&T]`,
+    /// `f(&mut holder, &x)`).
+    fn written_arguments(&self, args: &[Operand]) -> Vec<LocalId> {
+        args.iter()
+            .filter_map(|arg| match arg {
+                Operand::Copy(place) | Operand::Move(place)
+                    if !place.deref && place.field.is_none() =>
+                {
+                    Some(place.local)
+                }
+                _ => None,
+            })
+            .filter(|local| match self.body.locals[*local].ty {
+                Type::Ref(RefKind::Exclusive, Pointee::Value(p) | Pointee::Elements(p)) => {
+                    holds_borrow(self.program, self.program.pointees[p], &mut Vec::new())
+                }
+                _ => false,
+            })
+            .collect()
+    }
+
+    /// A returned loan of the body's own storage (not through a reference).
+    fn is_local_loan(&self, loan: LoanId) -> bool {
+        !self.is_placeholder(loan) && !self.loans[loan].1.path.steps.contains(&PathStep::Deref)
+    }
+
+    fn transfer_terminator(&self, block: BlockId, state: &mut State) {
         if let TerminatorKind::Call {
             callee,
             args,
@@ -434,6 +704,17 @@ impl<'a> Checker<'a> {
             if let Callee::Indirect(function) = callee {
                 used.extend(self.carried(state, function));
             }
+            for target in self.written_arguments(args) {
+                let values = args
+                    .iter()
+                    .filter(|arg| Self::operand_local(arg) != Some(target))
+                    .flat_map(|arg| self.carried(state, arg))
+                    .collect::<BTreeSet<_>>();
+                for referent in self.referents(state, target) {
+                    state[referent].extend(values.iter().copied());
+                }
+                state[target].extend(values);
+            }
             if self.borrowing[*destination] {
                 state[*destination] = self.call_result(state, callee, args);
             }
@@ -447,9 +728,8 @@ impl<'a> Checker<'a> {
     }
 
     /// The origins at each block's entry.
-    fn origins(&self) -> Vec<Vec<BTreeSet<LoanId>>> {
-        let locals = self.body.locals.len() + 1;
-        let mut entry = vec![vec![BTreeSet::new(); locals]; self.body.blocks.len()];
+    fn origins(&self) -> Vec<State<'_>> {
+        let mut entry = vec![self.empty_state(); self.body.blocks.len()];
         if self.body.blocks.is_empty() {
             return entry;
         }
@@ -458,11 +738,19 @@ impl<'a> Checker<'a> {
                 entry[0][parameter].insert(self.placeholders + parameter);
             }
         }
-        let mut work = vec![0];
-        let mut queued = vec![false; self.body.blocks.len()];
-        queued[0] = true;
-        while let Some(block) = work.pop() {
-            queued[block] = false;
+        // Every reachable block is visited at least once, even one reached
+        // with no loans (it may create some), in reverse postorder so a
+        // block's predecessors mostly come first.
+        let order = self.reverse_postorder();
+        let mut position = vec![usize::MAX; self.body.blocks.len()];
+        for (index, block) in order.iter().enumerate() {
+            position[*block] = index;
+        }
+        let mut work = (0..order.len()).collect::<BTreeSet<_>>();
+        let mut reached = vec![false; self.body.blocks.len()];
+        reached[0] = true;
+        while let Some(next_position) = work.pop_first() {
+            let block = order[next_position];
             let mut state = entry[block].clone();
             for (index, statement) in self.body.blocks[block].statements.iter().enumerate() {
                 self.transfer_statement((block, index), statement, &mut state);
@@ -470,18 +758,68 @@ impl<'a> Checker<'a> {
             self.transfer_terminator(block, &mut state);
             for next in self.successors(block) {
                 let mut changed = false;
-                for (local, loans) in state.iter().enumerate() {
+                // The sink (the last set) carries nothing.
+                let sets = state.sets.len() - 1;
+                for (slot, loans) in state.sets[..sets].iter().enumerate() {
                     for loan in loans {
-                        changed |= entry[next][local].insert(*loan);
+                        changed |= entry[next].sets[slot].insert(*loan);
                     }
                 }
-                if changed && !queued[next] {
-                    queued[next] = true;
-                    work.push(next);
+                // Per-field loans join field by field; a local whose fields
+                // one predecessor does not know keeps only its whole set.
+                if !reached[next] {
+                    reached[next] = true;
+                    entry[next].parts = state.parts.clone();
+                    changed = true;
+                } else {
+                    entry[next]
+                        .parts
+                        .retain(|local, parts| match state.parts.get(local) {
+                            Some(incoming) if incoming.len() == parts.len() => {
+                                for (part, loans) in parts.iter_mut().zip(incoming) {
+                                    for loan in loans {
+                                        changed |= part.insert(*loan);
+                                    }
+                                }
+                                true
+                            }
+                            _ => {
+                                changed = true;
+                                false
+                            }
+                        });
+                }
+                if changed && position[next] != usize::MAX {
+                    work.insert(position[next]);
                 }
             }
         }
         entry
+    }
+
+    /// The blocks reachable from the entry, in reverse postorder.
+    fn reverse_postorder(&self) -> Vec<BlockId> {
+        let blocks = self.body.blocks.len();
+        let mut seen = vec![false; blocks];
+        let mut post = Vec::with_capacity(blocks);
+        // An explicit stack of (block, its successors, next successor).
+        let mut stack = vec![(0, self.successors(0), 0)];
+        seen[0] = true;
+        while let Some((block, successors, next)) = stack.last_mut() {
+            if let Some(&successor) = successors.get(*next) {
+                *next += 1;
+                if !seen[successor] {
+                    seen[successor] = true;
+                    let successors = self.successors(successor);
+                    stack.push((successor, successors, 0));
+                }
+            } else {
+                post.push(*block);
+                stack.pop();
+            }
+        }
+        post.reverse();
+        post
     }
 
     /// Locals read by an operand.
@@ -543,7 +881,13 @@ impl<'a> Checker<'a> {
                 if let TerminatorKind::Call { destination, .. } = &data.terminator.kind {
                     live.remove(destination);
                 }
-                live.extend(Self::terminator_uses(&data.terminator.kind));
+                // Only a local that can hold a borrow can keep a loan live.
+                let holding = |local: &LocalId| self.borrowing[*local];
+                live.extend(
+                    Self::terminator_uses(&data.terminator.kind)
+                        .into_iter()
+                        .filter(holding),
+                );
                 self.kill_dead(block, data.statements.len(), &mut live);
                 for (index, statement) in data.statements.iter().enumerate().rev() {
                     points[index] = live.clone();
@@ -551,7 +895,7 @@ impl<'a> Checker<'a> {
                     if !place.deref && place.field.is_none() {
                         live.remove(&place.local);
                     }
-                    live.extend(Self::statement_uses(statement));
+                    live.extend(Self::statement_uses(statement).into_iter().filter(holding));
                     self.kill_dead(block, index, &mut live);
                 }
                 if live != live_in[block] {
@@ -574,11 +918,7 @@ impl<'a> Checker<'a> {
     }
 
     /// The loans live at a point, with whether each is used exclusively.
-    fn live_loans(
-        &self,
-        state: &[BTreeSet<LoanId>],
-        live: &BTreeSet<LocalId>,
-    ) -> BTreeMap<LoanId, bool> {
+    fn live_loans(&self, state: &State, live: &BTreeSet<LocalId>) -> BTreeMap<LoanId, bool> {
         let mut out: BTreeMap<LoanId, bool> = BTreeMap::new();
         let activated = &state[self.activated()];
         for local in live {
@@ -601,7 +941,7 @@ impl<'a> Checker<'a> {
         steps: &[PathStep],
         access: Access,
         what: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), Rejection> {
         for (loan, exclusive) in live {
             let path = &self.loans[*loan].1.path;
             if path.local != local || !overlaps(&path.steps, steps) {
@@ -614,12 +954,26 @@ impl<'a> Checker<'a> {
             }
             if access == Access::Write || *exclusive {
                 let (position, _) = self.loans[*loan];
-                return Err(format!(
-                    "{what} _{local} while a {} loan of it (created at bb{}[{}]) is live",
-                    if *exclusive { "exclusive" } else { "shared" },
-                    position.0,
-                    position.1
-                ));
+                let kind = if *exclusive { "exclusive" } else { "shared" };
+                let verb = match what {
+                    "reading" => "read",
+                    "moving" => "move",
+                    "writing" => "write to",
+                    "borrowing" => "borrow",
+                    "dropping" => "drop",
+                    _ => "end the storage of",
+                };
+                return Err(Rejection {
+                    reason: format!(
+                        "{what} _{local} while a {kind} loan of it (created at bb{}[{}]) is live",
+                        position.0, position.1
+                    ),
+                    message: format!(
+                        "cannot {verb} this value while a {kind} borrow of it is live; use the borrow first, or wait until its last use"
+                    ),
+                    span: Span::default(),
+                    loan: Some(*loan),
+                });
             }
         }
         Ok(())
@@ -643,7 +997,7 @@ impl<'a> Checker<'a> {
         &self,
         live: &BTreeMap<LoanId, bool>,
         operand: &Operand,
-    ) -> Result<(), String> {
+    ) -> Result<(), Rejection> {
         let (place, access, what) = match operand {
             Operand::Copy(place) => (place, Access::Read, "reading"),
             Operand::Move(place) => (place, Access::Write, "moving"),
@@ -657,12 +1011,27 @@ impl<'a> Checker<'a> {
         self.conflict(live, place.local, &steps, access, what)
     }
 
-    fn run(&self) -> Result<(), String> {
+    fn run(&self) -> Result<(), Rejection> {
+        // Without a loan in the body nothing can conflict: placeholders
+        // never do, and neither a result nor a suspension can hold one.
+        if self.info.loans.is_empty() {
+            return Ok(());
+        }
+        // Only an access to a local some loan is taken on can conflict.
+        let loaned = self
+            .loans
+            .iter()
+            .map(|(_, loan)| loan.path.local)
+            .collect::<BTreeSet<_>>();
         let entry = self.origins();
         let after = self.liveness();
         let name = &self.body.name;
         for (block, data) in self.body.blocks.iter().enumerate() {
             let mut state = entry[block].clone();
+            let first_span = data
+                .statements
+                .first()
+                .map_or(data.terminator.span, |statement| statement.span);
             if let Some(suspension) = self.info.suspends.get(&block) {
                 let mut live = after[block].first().cloned().unwrap_or_default();
                 if let Some(statement) = data.statements.first() {
@@ -672,14 +1041,36 @@ impl<'a> Checker<'a> {
                 for loan in self.live_loans(&state, &live).keys() {
                     let path = &self.loans[*loan].1.path;
                     if locals.contains(&path.local) && !path.steps.contains(&PathStep::Deref) {
-                        return Err(format!(
-                            "fn {name}: a borrow of _{} is live across suspension point {}",
-                            path.local, suspension.point
-                        ));
+                        let mut rejection = Rejection::new(
+                            format!(
+                                "a borrow of _{} is live across suspension point {}",
+                                path.local, suspension.point
+                            ),
+                            "a borrow of a local of this handled body is live across a suspension point; the local moves into the suspended state",
+                        );
+                        rejection.loan = Some(*loan);
+                        return Err(rejection.at(name, first_span));
                     }
                 }
             }
             for (index, statement) in data.statements.iter().enumerate() {
+                let StatementKind::Assign(target, _) = &statement.kind;
+                let touched = Self::statement_uses(statement)
+                    .iter()
+                    .chain([&target.local])
+                    .chain(
+                        self.info
+                            .storage_dead
+                            .get(&(block, index))
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .any(|local| loaned.contains(local))
+                    || self.loan_at.contains_key(&(block, index));
+                if !touched {
+                    self.transfer_statement((block, index), statement, &mut state);
+                    continue;
+                }
                 // A whole-local assignment ends the value it replaces: the
                 // destination's old loans are not live past this point.
                 let mut holders = after[block][index].clone();
@@ -698,11 +1089,11 @@ impl<'a> Checker<'a> {
                     let live = self.live_loans(&state, &before);
                     for local in dead {
                         self.conflict(&live, *local, &[], Access::Write, "ending the storage of")
-                            .map_err(|e| format!("fn {name}: {e}"))?;
+                            .map_err(|e| e.at(name, statement.span))?;
                     }
                 }
                 let StatementKind::Assign(place, rvalue) = &statement.kind;
-                let check = || -> Result<(), String> {
+                let check = || -> Result<(), Rejection> {
                     if let Some(&id) = self.loan_at.get(&(block, index)) {
                         let loan = &self.loans[id].1;
                         let access = if loan.borrow == Borrow::Exclusive {
@@ -729,18 +1120,18 @@ impl<'a> Checker<'a> {
                             self.operand_access(&live, &operand)?;
                         }
                     }
-                    if !place.deref {
-                        self.conflict(
-                            &live,
-                            place.local,
-                            &self.place_steps(place),
-                            Access::Write,
-                            "writing",
-                        )?;
-                    }
+                    // A write through a reference is a write to its referent:
+                    // it conflicts with a live reborrow of the reference.
+                    self.conflict(
+                        &live,
+                        place.local,
+                        &self.place_steps(place),
+                        Access::Write,
+                        "writing",
+                    )?;
                     Ok(())
                 };
-                check().map_err(|e| format!("fn {name}: {e}"))?;
+                check().map_err(|e| e.at(name, statement.span))?;
                 self.transfer_statement((block, index), statement, &mut state);
             }
             let mut holders = after[block][data.statements.len()].clone();
@@ -749,45 +1140,60 @@ impl<'a> Checker<'a> {
             }
             let live = self.live_loans(&state, &holders);
             if let Some(dead) = self.info.storage_dead.get(&(block, data.statements.len())) {
+                // Storage ends before a call or switch, which still reads its
+                // operands. A return's value is read before the frame's
+                // storage ends, and a returned local loan is its own error.
+                let mut before = after[block][data.statements.len()].clone();
+                if !matches!(data.terminator.kind, TerminatorKind::Return(_)) {
+                    before.extend(Self::terminator_uses(&data.terminator.kind));
+                }
+                let live = self.live_loans(&state, &before);
                 for local in dead {
                     self.conflict(&live, *local, &[], Access::Write, "ending the storage of")
-                        .map_err(|e| format!("fn {name}: {e}"))?;
+                        .map_err(|e| e.at(name, data.terminator.span))?;
                 }
             }
-            match &data.terminator.kind {
-                TerminatorKind::Call { callee, args, .. } => {
-                    for arg in args {
-                        self.operand_access(&live, arg)
-                            .map_err(|e| format!("fn {name}: {e}"))?;
+            let check = || -> Result<(), Rejection> {
+                match &data.terminator.kind {
+                    TerminatorKind::Call { callee, args, .. } => {
+                        for arg in args {
+                            self.operand_access(&live, arg)?;
+                        }
+                        if let Callee::Indirect(function) = callee {
+                            self.operand_access(&live, function)?;
+                        }
                     }
-                    if let Callee::Indirect(function) = callee {
-                        self.operand_access(&live, function)
-                            .map_err(|e| format!("fn {name}: {e}"))?;
+                    TerminatorKind::Drop { place, .. } if !place.deref => {
+                        self.conflict(
+                            &live,
+                            place.local,
+                            &self.place_steps(place),
+                            Access::Write,
+                            "dropping",
+                        )?;
                     }
-                }
-                TerminatorKind::Drop { place, .. } if !place.deref => {
-                    self.conflict(
-                        &live,
-                        place.local,
-                        &self.place_steps(place),
-                        Access::Write,
-                        "dropping",
-                    )
-                    .map_err(|e| format!("fn {name}: {e}"))?;
-                }
-                TerminatorKind::Return(value) => {
-                    if let Some(loan) = self.carried(&state, value).into_iter().find(|loan| {
-                        !self.is_placeholder(*loan)
-                            && !self.loans[*loan].1.path.steps.contains(&PathStep::Deref)
-                    }) {
-                        return Err(format!(
-                            "fn {name}: the result borrows local _{}, which does not outlive the call",
-                            self.loans[loan].1.path.local
-                        ));
+                    TerminatorKind::Return(value) => {
+                        if let Some(loan) = self
+                            .carried(&state, value)
+                            .into_iter()
+                            .find(|loan| self.is_local_loan(*loan))
+                        {
+                            let mut rejection = Rejection::new(
+                                format!(
+                                    "the result borrows local _{}, which does not outlive the call",
+                                    self.loans[loan].1.path.local
+                                ),
+                                "the result borrows local storage, which does not outlive the call",
+                            );
+                            rejection.loan = Some(loan);
+                            return Err(rejection);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
-            }
+                Ok(())
+            };
+            check().map_err(|e| e.at(name, data.terminator.span))?;
         }
         Ok(())
     }
@@ -894,7 +1300,9 @@ mod tests {
                 builtins: Builtins(Vec::new()),
                 coercions: Coercions(Vec::new()),
             };
-            Checker::new(program, &body, &self.info).run()
+            Checker::new(program, &body, &self.info)
+                .run()
+                .map_err(|rejection| rejection.reason)
         }
     }
 
@@ -931,6 +1339,32 @@ mod tests {
         assert!(test(true).unwrap_err().contains("writing _0"));
         // After the last use of both, the owner may change.
         test(false).unwrap();
+    }
+
+    #[test]
+    fn a_loan_made_after_a_loan_free_block_reaches_later_blocks() {
+        // bb0 holds no loan; bb1 borrows; bb2 writes the owner and then
+        // uses the borrow. bb1 must be visited even though it receives
+        // nothing, or bb2 never sees the loan.
+        let (program, array, shared, _) = types();
+        let result = Test {
+            locals: vec![array, shared, Type::I64],
+            blocks: vec![
+                (
+                    vec![(2, Rvalue::Use(Operand::Constant(0, Type::I64)))],
+                    TerminatorKind::Goto(1),
+                ),
+                (
+                    vec![(1, view(ViewSource::Array(0), None, None))],
+                    TerminatorKind::Goto(2),
+                ),
+                (vec![(0, write(array)), (2, copy(1))], done()),
+            ],
+            info: CheckInfo::default(),
+        }
+        .loan(1, 0, Borrow::Shared, path(0, vec![whole()]))
+        .run(&program);
+        assert!(result.unwrap_err().contains("writing _0"));
     }
 
     #[test]

@@ -130,6 +130,50 @@ Rules:
 - Disjoint record fields may be borrowed exclusively at the same time;
   index ranges are never assumed disjoint, except the two halves of
   `Slice.split_at_mut`.
+- A `let mut` view or reference can be rebound. From then on it borrows
+  its new storage, and after a branch that may rebind it, both.
+- A shared view or reference owns nothing: dropping it while a view
+  derived from it is live is fine, and the derived view keeps the owner
+  borrowed.
+- Borrow conflicts are decided on the function's control-flow graph
+  (`mir::borrowck`), so a borrow used after the storage it points to ends
+  is rejected where that storage ends.
+
+```kush eval
+fn main() -> Unit ! {io} {
+    let a: [i64; 4] = [1, 2, 3, 4];
+    let mut rest = &a[..];
+    let mut total = 0;
+    while rest.len() > 0 {
+        total = total + rest.get(0);
+        rest = &rest[1..];
+    }
+    print_i64(total);
+
+    let parent = &a[..];
+    let child = &parent[2..];
+    drop(parent);
+    print_i64(child.get(0));
+}
+```
+
+```output
+10
+3
+```
+
+```kush reject
+fn main() -> i64 ! {} {
+    let a: [i64; 2] = [5, 6];
+    let mut v = &a[..];
+    {
+        let b: [i64; 2] = [7, 8];
+        v = &b[..];
+    }
+    v.get(0)
+}
+// error: cannot end the storage of this value while a shared borrow of it is live
+```
 
 ```kush eval
 fn main() -> Unit ! {io, alloc} {

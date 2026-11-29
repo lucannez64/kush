@@ -606,13 +606,6 @@ fn borrowed_text_escape_positions_are_rejected() {
         }",
         "cannot match a divergent",
     );
-    rejects(
-        "fn main() -> Unit ! {alloc} {
-            let s = \"abc\";
-            let mut view = s.as_str();
-        }",
-        "borrowed views are not mutable bindings",
-    );
 }
 
 #[test]

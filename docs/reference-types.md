@@ -344,6 +344,64 @@ programs before any MIR exists. The accepting traces run on both checkers
 - R4 for elided results;
 - making the new checker decide.
 
+### As built: BORROWCK-SWITCH
+
+The loan-set checker decides. `mir::loan_decide` runs it on every program
+the tree checker accepted (and on staged code in `runtime_compile`), before
+suspension lowering, whose own error wins when both reject. Its rejection is
+a diagnostic at the conflicting access, with a note where the loan was taken.
+`KUSH_BORROWCK=off` skips it, and the shadow mode is gone.
+
+The tree checker's loan rules are the oracle for one step: they still run and
+still reject, except for the R3 relaxations, which only the new checker
+decides. A program is accepted when both accept. The two cannot simply be
+swapped: `ownership.rs` stops at its first error and its loan state drives
+its move and drop tracking, and the new checker has no universal checks yet
+for a borrow stored through a parameter, so it is not yet a superset of the
+old rules. FND-REF-CLEANUP deletes the old loan half once it is.
+
+- **R3a.** Dropping a shared view or reference local while a child derived
+  from it is live is accepted. The child keeps the owner's loan.
+- **R3b.** `let mut` view and reference locals can be rebound. The tree
+  checker rebinds a reference's origins as it does a view's. It no longer
+  rejects an outer view or reference rebound to block-local storage at the
+  block's end. The new checker rejects it there only if the binding is used
+  afterwards.
+- **R3c** was already true: the tree checker's last-use release covers
+  reference locals as well as views (`borrowck_loans::r3c_*`).
+- **Writes through references** are followed: a write through `*r`, or a
+  call taking `&mut` whose referent can hold a borrow, adds what it stores to
+  each local `r` may point into, and to `r`.
+- Storage that ends just before a call or switch is checked against what
+  that terminator reads. A return reads its value before the frame's storage
+  ends.
+- **Per-field origins.** A record local built field by field, copied, or
+  structurally coerced keeps one loan set per field beside its whole set. A
+  field read carries only its field's loans, and a coercion keeps only the
+  kept fields' loans, so a dropped field's loan is released
+  (`borrowing_references::structural_record_coercion_keeps_per_field_borrows`).
+  Any other change to the local drops its per-field sets. At a join they
+  merge field by field, or drop when one predecessor lacks them.
+- **Fixes found on the way:**
+  - The origin dataflow queued a block only when it gained a loan, so a
+    block reached with none was never visited, and the loans it created
+    never reached later blocks. Every reachable block is now visited, in
+    reverse postorder (`a_loan_made_after_a_loan_free_block_reaches_later_blocks`).
+  - The suite found a view rebound to a block-local array and read by the
+    next call. That was the terminator storage-end case above.
+- **Cost.** A body without loans is skipped. The state has sets only for
+  locals that can hold a borrow, liveness tracks only those locals, and live
+  loans are computed only where a statement touches a borrowed local. The
+  first check of a program that is checked again with `std.sched` skips the
+  loan check. `kush check` on the example projects (dev build, 2026-11-29):
+  kernel 460 → 610 ms, tactics 540 → 640 ms, gameboy 1970 → 2020 ms.
+  FND-REF-CLEANUP removes the old loan half, which pays some of that back.
+
+**Left:** per-slot origins inside references and containers, `Index`
+disjointness from facts, universal checks for borrows stored through
+parameters, and R4 for elided results. These go with FND-REF-CLEANUP, which
+needs the new checker to reject everything the old loan rules reject.
+
 ## 6. What falls out
 
 1. **Parent and child.** The ancestry walk is not needed. A child holds its

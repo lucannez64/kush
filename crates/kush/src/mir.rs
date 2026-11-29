@@ -1009,29 +1009,23 @@ pub(crate) fn check_all_from(program: &Executable, from: usize) -> Result<usize,
     Ok(program.functions.len() - from)
 }
 
-/// With `KUSH_CHECK_MIR=1`, build the check MIR of the functions from
-/// `from` on, as a compile error when one does not build. Called where the
-/// checker finishes a program and where staging checks generated code.
-/// FND-BORROWCK-LOANS: `KUSH_BORROWCK=shadow` runs the loan-set checker on
-/// programs the rest of the pipeline accepted.
-pub(crate) fn shadow_requested() -> bool {
-    std::env::var_os("KUSH_BORROWCK").is_some_and(|value| value == "shadow")
-}
-
-/// The loan-set checker on the functions from `from` on of an accepted,
-/// unlowered program: a rejection is a disagreement with the tree checker.
-pub(crate) fn loan_shadow(program: &Executable, from: usize) -> Result<(), crate::Diagnostic> {
+/// FND-BORROWCK-SWITCH: the loan-set checker decides loans, on the
+/// functions from `from` on of an unlowered program that the tree checker
+/// accepted. `KUSH_BORROWCK=off` skips it, to compare with the tree
+/// checker's loan rules alone.
+pub(crate) fn loan_decide(program: &Executable, from: usize) -> Result<(), crate::Diagnostic> {
+    if std::env::var_os("KUSH_BORROWCK").is_some_and(|value| value == "off") {
+        return Ok(());
+    }
     for index in from..program.functions.len() {
-        borrowck::check(program, index).map_err(|reason| {
-            crate::Diagnostic::new(
-                crate::Span::default(),
-                format!("internal error: the loan-set borrow checker disagrees: {reason}"),
-            )
-        })?;
+        borrowck::decide(program, index)?;
     }
     Ok(())
 }
 
+/// With `KUSH_CHECK_MIR=1`, build the check MIR of the functions from
+/// `from` on, as a compile error when one does not build. Called where the
+/// checker finishes a program and where staging checks generated code.
 pub(crate) fn check_requested(program: &Executable, from: usize) -> Result<(), crate::Diagnostic> {
     if !std::env::var_os("KUSH_CHECK_MIR").is_some_and(|value| value == "1") {
         return Ok(());

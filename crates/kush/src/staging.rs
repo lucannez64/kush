@@ -370,9 +370,7 @@ pub(crate) fn runtime_compile(program: &ex::Executable, graph: &[u8]) -> Result<
     crate::ownership::check_generated(&mut program, from)?;
     crate::grades::check_generated(&program, from)?;
     crate::mir::check_requested(&program, from)?;
-    if crate::mir::shadow_requested() {
-        crate::mir::loan_shadow(&program, from)?;
-    }
+    crate::mir::loan_decide(&program, from)?;
     Ok(CompiledArtifact {
         program: std::sync::Arc::new(program),
         entry,

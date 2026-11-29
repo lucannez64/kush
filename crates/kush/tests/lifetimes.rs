@@ -2052,27 +2052,47 @@ fn returned_mutable_subviews_check_runtime_bounds() {
 }
 
 #[test]
-fn view_locals_are_single_assignment() {
-    rejects(
-        r#"fn main() -> Unit ! {} {
+fn view_locals_can_be_rebound() {
+    // R3b (docs/reference-types.md section 9): a `let mut` view is rebound,
+    // and from then on borrows its new storage.
+    agrees(
+        r#"fn main() -> i64 ! {} {
             let mut a: [i64; 2] = [1, 2];
             let mut b: [i64; 2] = [3, 4];
             let mut view: &mut [i64] = &mut a[..];
             view = &mut b[..];
             Slice.set(view, 0, 5);
+            a[0] + b[0]
         }"#,
-        "cannot be reassigned",
+        6,
+        "",
     );
-    rejects(
-        r#"fn main() -> Unit ! {} {
+    agrees(
+        r#"fn main() -> i64 ! {} {
             let mut a: [i64; 2] = [1, 2];
             let mut b: [i64; 2] = [3, 4];
             let flag = true;
             let mut view: &mut [i64] = &mut a[..];
             if flag { view = &mut b[..]; }
             Slice.set(view, 0, 5);
+            a[0] + b[0]
         }"#,
-        "cannot be reassigned",
+        6,
+        "",
+    );
+    // Either branch's storage may be the one borrowed.
+    rejects(
+        r#"fn main() -> i64 ! {} {
+            let mut a: [i64; 2] = [1, 2];
+            let mut b: [i64; 2] = [3, 4];
+            let flag = true;
+            let mut view: &mut [i64] = &mut a[..];
+            if flag { view = &mut b[..]; }
+            a[0] = 9;
+            Slice.set(view, 0, 5);
+            b[0]
+        }"#,
+        "borrow",
     );
 }
 

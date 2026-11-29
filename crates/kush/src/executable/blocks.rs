@@ -339,18 +339,6 @@ impl Checker<'_, '_> {
                     self.lambda_hint = None;
                     let value = value?;
                     self.drain_hoisted(hoist_base, &mut checked);
-                    if value.ty.is_ref() && *mutable {
-                        return Err(Diagnostic::new(
-                            pattern.span,
-                            "reference bindings are immutable: a reborrow derives from the stored reference, so assign a new reference by binding a fresh 'let' instead of rebinding it",
-                        ));
-                    }
-                    if value.ty.is_view() && *mutable {
-                        return Err(Diagnostic::new(
-                            pattern.span,
-                            "borrowed views are not mutable bindings and cannot be reassigned; bind them with 'let' without 'mut'",
-                        ));
-                    }
                     diverges = value.ty == Type::Never;
                     let ty = match annotation {
                         Some(ty) if self.types.is_structural(ty) => value.ty,
