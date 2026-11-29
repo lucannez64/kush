@@ -237,6 +237,9 @@ impl Checker<'_, '_> {
                 Some(IType::App(Head::Tuple(items.len()), items))
             }
             ast::ExprKind::Call { callee, arguments } => {
+                if let Some(name) = self.builtin_callee(callee) {
+                    return self.builtin_shape(&name, arguments, value.span, solver);
+                }
                 let (id, explicit) = self.constructor_target(callee)?;
                 explicit.is_empty().then_some(())?;
                 self.constructor_shape(id, arguments, value.span, solver)
@@ -247,6 +250,99 @@ impl Checker<'_, '_> {
                 self.constructor_shape(id, &[], value.span, solver)
             }
         }
+    }
+
+    /// The name of a builtin callee written without `::<..>`.
+    fn builtin_callee(&self, callee: &ast::Expr) -> Option<String> {
+        let id = self.resolution.reference(callee.span)?;
+        let binding = &self.resolution.bindings[id];
+        (binding.kind == BindingKind::Builtin).then(|| binding.name.clone())
+    }
+
+    /// FND-INFER-BUILTINS: the declared generic signatures of the element-
+    /// generic builtins, as shapes:
+    ///
+    /// ```text
+    /// Vec.new<T>() -> Vec<T>          Vec.with_capacity<T>(i64) -> Vec<T>
+    /// Vec.push<T>(Vec<T>, T) -> Vec<T>    Box.new<T>(T) -> Box<T>
+    /// ```
+    ///
+    /// The receiver of `Vec.push` is shaped only when it is itself one of
+    /// these calls or a local; a borrowed receiver (`&mut Vec<T>`) is not
+    /// shaped.
+    fn builtin_shape(
+        &mut self,
+        name: &str,
+        arguments: &[ast::Expr],
+        span: Span,
+        solver: &mut Solver,
+    ) -> Option<IType> {
+        match (name, arguments) {
+            ("Vec.new", []) | ("Vec.with_capacity", [_]) => {
+                Some(IType::App(Head::Vec, vec![solver.fresh()]))
+            }
+            ("Box.new", [payload]) => {
+                let payload = self.value_shape(payload, solver)?;
+                Some(IType::App(Head::Box, vec![payload]))
+            }
+            ("Vec.push", [receiver, value]) => {
+                let element = solver.fresh();
+                let vector = IType::App(Head::Vec, vec![element.clone()]);
+                let receiver = self.value_shape(receiver, solver)?;
+                let value = self.value_shape(value, solver)?;
+                let interner = Interner {
+                    types: self.types,
+                    span,
+                };
+                solver.unify(&vector, &receiver, &interner).ok()?;
+                solver.unify(&element, &value, &interner).ok()?;
+                Some(vector)
+            }
+            _ => None,
+        }
+    }
+
+    /// The type a `Vec.push(receiver, value)` receiver is checked against
+    /// when the receiver is `Vec.new()` or `Vec.with_capacity(n)`, which
+    /// cannot type themselves: from the expected result and the value.
+    /// `None` leaves the receiver to the ordinary path.
+    pub(super) fn push_receiver(
+        &mut self,
+        arguments: &[ast::Expr],
+        expected: Option<Type>,
+        span: Span,
+    ) -> Option<Type> {
+        let [receiver, _] = arguments else {
+            return None;
+        };
+        let ast::ExprKind::Call { callee, .. } = &receiver.kind else {
+            return None;
+        };
+        if !matches!(
+            self.builtin_callee(callee).as_deref(),
+            Some("Vec.new" | "Vec.with_capacity")
+        ) {
+            return None;
+        }
+        let mut solver = Solver::default();
+        let shape = self.builtin_shape("Vec.push", arguments, span, &mut solver)?;
+        if let Some(expected) = expected.filter(|ty| matches!(ty, Type::Vec(_))) {
+            let interner = Interner {
+                types: self.types,
+                span,
+            };
+            solver
+                .unify(&shape, &IType::Known(expected), &interner)
+                .ok()?;
+        }
+        if solver.has_free(&shape) {
+            return None;
+        }
+        let mut interner = Interner {
+            types: self.types,
+            span,
+        };
+        solver.zonk(&shape, &mut interner).ok()
     }
 
     /// `Enum.Variant(payload..)` as `App(Enum, fresh variables)`, with each

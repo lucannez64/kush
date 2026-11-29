@@ -389,8 +389,24 @@ fn main() -> Unit ! {io, alloc} {
 7
 ```
 
-Element types are not inferred from later uses; annotate the binding or
-write `Vec.new::<T>()`:
+An empty vector takes its element type from the expected type, or, as the
+receiver of `Vec.push`, from the pushed value:
+
+```kush eval
+fn main() -> Unit ! {io, alloc} {
+    let v: Vec<i64> = Vec.push(Vec.new(), 7);
+    let b: u8 = 3;
+    let w = Vec.push(Vec.with_capacity(4), b);   // Vec<u8>
+    print_i64(v.len() + w.len());
+}
+```
+
+```output
+2
+```
+
+Element types are not inferred from later statements yet (planned:
+FND-INFER-LET); annotate the binding or write `Vec.new::<T>()`:
 
 ```kush reject
 fn main() -> i64 ! {alloc} {

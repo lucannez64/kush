@@ -169,6 +169,19 @@ turns an owner into a borrow: the head comes from the argument.
      a variable. Section 2's reuse of checked fallbacks is left out.
      Lifting that limit means checking those arguments in the pre-pass and
      reusing the result.
+
+   *As built (INFER-BUILTINS):* `Vec.new`, `Vec.with_capacity`, `Vec.push`
+   and `Box.new` have shapes, with the signatures
+   `Vec.new<T>() -> Vec<T>`, `Vec.with_capacity<T>(i64) -> Vec<T>`,
+   `Vec.push<T>(Vec<T>, T) -> Vec<T>` and `Box.new<T>(T) -> Box<T>`.
+   - A `Vec.push` whose receiver is `Vec.new()` or `Vec.with_capacity(n)`
+     checks that receiver against the `Vec<T>` solved from the expected
+     result and the pushed value. Today such a receiver is always "cannot
+     infer the element type", so no accepted program changes.
+   - The other `Vec.*` operations borrow their receiver, so it already has a
+     type.
+   - `Array.fill` and the `Option`/`Result` helpers were not needed by any
+     probe, and stay as they were.
 2. **INFER-SHAPES**: the shape pass for literals, constructors, records,
    tuples, arrays and generic calls, wired into `infer_inner` where an
    argument's declared type mentions an unsolved variable. **Done when**

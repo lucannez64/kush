@@ -14,7 +14,7 @@ fn both<T>(a: T, b: T) -> T ! {} { a }
 "#;
 
 fn agrees(body: &str, expected: i64) {
-    let source = format!("{OPT}\nfn main() -> i64 ! {{}} {{ {body} }}");
+    let source = format!("{OPT}\nfn main() -> i64 ! {{alloc}} {{ {body} }}");
     let program = check(&source).unwrap_or_else(|error| panic!("{error:?}\n{source}"));
     assert_eq!(
         program.evaluate(&mut Vec::new()).unwrap(),
@@ -36,7 +36,7 @@ fn agrees(body: &str, expected: i64) {
 }
 
 fn rejects(body: &str, fragment: &str) {
-    let source = format!("{OPT}\nfn main() -> i64 ! {{}} {{ {body} }}");
+    let source = format!("{OPT}\nfn main() -> i64 ! {{alloc}} {{ {body} }}");
     let error = check(&source).unwrap_err();
     assert!(
         error.message.contains(fragment),
@@ -95,5 +95,43 @@ fn an_unshaped_argument_leaves_the_constructor_unsolved() {
     rejects(
         "let r = first(Opt.None, { 3 }); r",
         "generic constructor needs an expected enum type",
+    );
+}
+
+/// FND-INFER-BUILTINS: `Vec.push`'s receiver takes its element type from the
+/// expected result and the pushed value.
+#[test]
+fn an_empty_push_receiver_takes_the_expected_element() {
+    agrees(
+        "let v: Vec<i64> = Vec.push(Vec.new(), 7); Vec.get(&v, 0)",
+        7,
+    );
+}
+
+#[test]
+fn an_empty_push_receiver_takes_the_value_type() {
+    agrees(
+        "let b: u8 = 3; let w = Vec.push(Vec.with_capacity(4), b); \
+         Int.convert(Vec.get(&w, 0))",
+        3,
+    );
+}
+
+#[test]
+fn builtin_calls_are_shaped_inside_generic_calls() {
+    agrees(
+        "let b: u8 = 6; let x = Vec.push(Vec.new(), 5); \
+         let y = both(Vec.push(Vec.new(), 1), x); \
+         let z = both(Box.new(2), Box.new(b)); \
+         Vec.len(&y) + Int.convert(Box.take(z))",
+        3,
+    );
+}
+
+#[test]
+fn an_unsolved_element_keeps_todays_diagnostic() {
+    rejects(
+        "let v = Vec.push(Vec.new(), Vec.new()); 0",
+        "cannot infer the element type",
     );
 }

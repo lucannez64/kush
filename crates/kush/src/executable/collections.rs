@@ -531,7 +531,14 @@ impl Checker<'_, '_> {
             }
             self.refined_use_ok = true;
         }
-        let first = self.expr(&arguments[0]);
+        // FND-INFER-BUILTINS: `Vec.push(Vec.new(), x)` takes the receiver's
+        // element type from the expected result and the value.
+        let receiver = if name == "Vec.push" {
+            self.push_receiver(arguments, expected, span)
+        } else {
+            None
+        };
+        let first = self.expr_expected(&arguments[0], receiver);
         self.refined_use_ok = false;
         let first = first?;
         self.vec_call_with(name, first, &arguments[1..], expected, span)
