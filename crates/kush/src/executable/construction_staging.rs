@@ -401,7 +401,10 @@ impl Checker<'_, '_> {
             span,
             resource: None,
         };
-        let reference_ty = Type::Ref(self.types.pointer(Type::Bytes));
+        let reference_ty = Type::Ref(
+            RefKind::Shared,
+            Pointee::Value(self.types.pointer(Type::Bytes)),
+        );
         let reference = Expr {
             kind: ExprKind::BorrowPlace(Box::new(field)),
             ty: reference_ty,
@@ -555,7 +558,7 @@ impl Checker<'_, '_> {
             ));
         };
         let owner = self.expr(owner)?;
-        let Type::Ref(pointer) = owner.ty else {
+        let Type::Ref(RefKind::Shared, Pointee::Value(pointer)) = owner.ty else {
             return Err(Diagnostic::new(
                 span,
                 "Code.call expects &CompiledCode<fn(...)>",
@@ -618,7 +621,7 @@ impl Checker<'_, '_> {
         }
         self.require(ALLOC | PANIC, span)?;
         let reference = self.expr(&arguments[0])?;
-        let Type::Ref(pointer) = reference.ty else {
+        let Type::Ref(RefKind::Shared, Pointee::Value(pointer)) = reference.ty else {
             return Err(Diagnostic::new(span, "Code.clone expects &Code<fn(...)>"));
         };
         let ty = self.types.pointees[pointer];
@@ -645,7 +648,10 @@ impl Checker<'_, '_> {
         };
         let borrowed = Expr {
             kind: ExprKind::BorrowPlace(Box::new(field)),
-            ty: Type::Ref(self.types.pointer(Type::Bytes)),
+            ty: Type::Ref(
+                RefKind::Shared,
+                Pointee::Value(self.types.pointer(Type::Bytes)),
+            ),
             span,
             resource: None,
         };
@@ -869,7 +875,10 @@ impl Checker<'_, '_> {
                     Self::stage_emit_byte(slot, tag, &mut statements, span);
                     let reference = Expr {
                         kind: ExprKind::Borrow(capture_slot),
-                        ty: Type::Ref(self.types.pointer(capture.ty)),
+                        ty: Type::Ref(
+                            RefKind::Shared,
+                            Pointee::Value(self.types.pointer(capture.ty)),
+                        ),
                         span,
                         resource: None,
                     };
@@ -941,7 +950,7 @@ impl Checker<'_, '_> {
         let ty = self.locals[slot].ty;
         let reference = Expr {
             kind: ExprKind::Borrow(slot),
-            ty: Type::Ref(self.types.pointer(ty)),
+            ty: Type::Ref(RefKind::Shared, Pointee::Value(self.types.pointer(ty))),
             span,
             resource: None,
         };

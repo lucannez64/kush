@@ -1060,7 +1060,7 @@ impl Checker<'_, '_> {
                     .collect::<Vec<_>>();
                 if type_vars.contains(&id) && arguments.is_empty() {
                     if actual != Type::Never
-                        && !matches!(actual, Type::Ref(_) | Type::RefMut(_))
+                        && !matches!(actual, Type::Ref(_, Pointee::Value(_)))
                         && !actual.is_view()
                     {
                         let full = self.types.full(actual, span)?;
@@ -1179,7 +1179,8 @@ impl Checker<'_, '_> {
                 mutable,
                 inner,
             } => match (actual, &inner.kind) {
-                (Type::Ref(p), _) | (Type::RefMut(p), _) => {
+                (Type::Ref(RefKind::Shared, Pointee::Value(p)), _)
+                | (Type::Ref(RefKind::Exclusive, Pointee::Value(p)), _) => {
                     let pointee = self.types.pointees[p];
                     self.unify(
                         inner,
@@ -1191,7 +1192,10 @@ impl Checker<'_, '_> {
                         span,
                     )?;
                 }
-                (Type::Slice(p), ast::TypeKind::Slice(element)) if !*mutable => {
+                (
+                    Type::Ref(RefKind::Shared, Pointee::Elements(p)),
+                    ast::TypeKind::Slice(element),
+                ) if !*mutable => {
                     let pointee = self.types.pointees[p];
                     self.unify(
                         element,
@@ -1203,7 +1207,10 @@ impl Checker<'_, '_> {
                         span,
                     )?;
                 }
-                (Type::SliceMut(p), ast::TypeKind::Slice(element)) if *mutable => {
+                (
+                    Type::Ref(RefKind::Exclusive, Pointee::Elements(p)),
+                    ast::TypeKind::Slice(element),
+                ) if *mutable => {
                     let pointee = self.types.pointees[p];
                     self.unify(
                         element,

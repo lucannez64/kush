@@ -8,6 +8,7 @@
 //!   unrestricted.
 //! * Borrows are immutable and cannot escape a call/full expression or their
 //!   owner's scope. Loops must leave every outer owner as they found it.
+use crate::executable::{Pointee, RefKind};
 use crate::{
     Diagnostic, Span,
     executable::{Block, Coercion, Executable, Expr, ExprKind, Function, Pattern, Statement, Type},
@@ -101,7 +102,10 @@ pub(crate) fn check_generated(program: &mut Executable, from: usize) -> Result<(
                     let mut leaves = vec![crate::runtime_types::BorrowLeaf {
                         path: vec![],
                         lifetime: function.parameter_lifetimes.get(index).cloned().flatten(),
-                        mutable: matches!(local.ty, Type::RefMut(_)),
+                        mutable: matches!(
+                            local.ty,
+                            Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                        ),
                         variance: crate::variance::SignSet::POSITIVE,
                     }];
                     // A reference to a container exposes its element leaves as
@@ -134,7 +138,10 @@ pub(crate) fn check_generated(program: &mut Executable, from: usize) -> Result<(
                                 lifetime: leaf.lifetime,
                                 mutable: leaf.mutable,
                                 variance: leaf.variance.compose(
-                                    if matches!(local.ty, Type::RefMut(_)) {
+                                    if matches!(
+                                        local.ty,
+                                        Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                                    ) {
                                         crate::variance::SignSet::INVARIANT
                                     } else {
                                         crate::variance::SignSet::POSITIVE
@@ -162,7 +169,10 @@ pub(crate) fn check_generated(program: &mut Executable, from: usize) -> Result<(
             } else if function.result.is_ref() {
                 CallResult::Reference {
                     lifetime: function.result_lifetime.clone(),
-                    mutable: matches!(function.result, Type::RefMut(_)),
+                    mutable: matches!(
+                        function.result,
+                        Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                    ),
                 }
             } else if function
                 .result
@@ -437,7 +447,10 @@ pub(crate) fn check_generated(program: &mut Executable, from: usize) -> Result<(
                 checker.check_return_reference(
                     &origins,
                     lifetime.as_deref(),
-                    matches!(function.body.ty, Type::RefMut(_)),
+                    matches!(
+                        function.body.ty,
+                        Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                    ),
                     function.span,
                 )?;
             } else if checker.is_carrier_type(function.body.ty) {
@@ -588,7 +601,7 @@ fn stripped_provenance(mut provenance: RecordProvenance) -> RecordProvenance {
 /// The referent of a shared or exclusive reference type, through annotations.
 fn referent_of(pointees: &[Type], ty: Type) -> Option<Type> {
     match ty {
-        Type::Ref(p) | Type::RefMut(p) => Some(pointees[p]),
+        Type::Ref(_, Pointee::Value(p)) => Some(pointees[p]),
         Type::Annotated(p, _) => referent_of(pointees, pointees[p]),
         _ => None,
     }
@@ -603,7 +616,9 @@ fn container_carries_borrow(
     match ty {
         Type::Box(p) | Type::ArenaBox(p) | Type::Vec(p) | Type::AllocBox(p) | Type::AllocVec(p) => {
             match pointees[p] {
-                Type::Annotated(..) | Type::Ref(_) | Type::RefMut(_) | Type::Str => true,
+                Type::Annotated(..)
+                | Type::Ref(_, Pointee::Value(_))
+                | Type::Ref(RefKind::Shared, Pointee::Text) => true,
                 Type::Enum(id) | Type::Variants(id, _) if enums[id].borrowed => true,
                 inner => container_carries_borrow(enums, pointees, inner),
             }
@@ -822,49 +837,64 @@ fn leaves_of(
                 return Ok(());
             }
             match ty {
-                Type::Slice(_) => out.push(crate::runtime_types::BorrowLeaf {
-                    path: path.clone(),
-                    lifetime: hint,
-                    mutable: false,
-                    variance: position,
-                }),
-                Type::SliceMut(_) => out.push(crate::runtime_types::BorrowLeaf {
-                    path: path.clone(),
-                    lifetime: hint,
-                    mutable: true,
-                    variance: position,
-                }),
-                Type::Str => out.push(crate::runtime_types::BorrowLeaf {
-                    path: path.clone(),
-                    lifetime: hint,
-                    mutable: false,
-                    variance: position,
-                }),
-                Type::StrMut => out.push(crate::runtime_types::BorrowLeaf {
-                    path: path.clone(),
-                    lifetime: hint,
-                    mutable: true,
-                    variance: position,
-                }),
-                Type::Ref(_) => out.push(crate::runtime_types::BorrowLeaf {
-                    path: path.clone(),
-                    lifetime: hint,
-                    mutable: false,
-                    variance: position,
-                }),
-                Type::RefMut(_) => out.push(crate::runtime_types::BorrowLeaf {
-                    path: path.clone(),
-                    lifetime: hint,
-                    mutable: true,
-                    variance: position,
-                }),
+                Type::Ref(RefKind::Shared, Pointee::Elements(_)) => {
+                    out.push(crate::runtime_types::BorrowLeaf {
+                        path: path.clone(),
+                        lifetime: hint,
+                        mutable: false,
+                        variance: position,
+                    })
+                }
+                Type::Ref(RefKind::Exclusive, Pointee::Elements(_)) => {
+                    out.push(crate::runtime_types::BorrowLeaf {
+                        path: path.clone(),
+                        lifetime: hint,
+                        mutable: true,
+                        variance: position,
+                    })
+                }
+                Type::Ref(RefKind::Shared, Pointee::Text) => {
+                    out.push(crate::runtime_types::BorrowLeaf {
+                        path: path.clone(),
+                        lifetime: hint,
+                        mutable: false,
+                        variance: position,
+                    })
+                }
+                Type::Ref(RefKind::Exclusive, Pointee::Text) => {
+                    out.push(crate::runtime_types::BorrowLeaf {
+                        path: path.clone(),
+                        lifetime: hint,
+                        mutable: true,
+                        variance: position,
+                    })
+                }
+                Type::Ref(RefKind::Shared, Pointee::Value(_)) => {
+                    out.push(crate::runtime_types::BorrowLeaf {
+                        path: path.clone(),
+                        lifetime: hint,
+                        mutable: false,
+                        variance: position,
+                    })
+                }
+                Type::Ref(RefKind::Exclusive, Pointee::Value(_)) => {
+                    out.push(crate::runtime_types::BorrowLeaf {
+                        path: path.clone(),
+                        lifetime: hint,
+                        mutable: true,
+                        variance: position,
+                    })
+                }
                 Type::Annotated(p, label) => out.push(crate::runtime_types::BorrowLeaf {
                     path: path.clone(),
                     lifetime: labels
                         .get(label as usize)
                         .filter(|label| !label.is_empty())
                         .cloned(),
-                    mutable: matches!(pointees[p], Type::RefMut(_)),
+                    mutable: matches!(
+                        pointees[p],
+                        Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                    ),
                     variance: position,
                 }),
                 Type::Box(p) | Type::Vec(p) => go(
@@ -992,13 +1022,11 @@ fn collect_borrow_lifetimes_in(
             return;
         }
         match ty {
-            Type::Slice(p)
-            | Type::SliceMut(p)
-            | Type::Ref(p)
-            | Type::RefMut(p)
+            Type::Ref(_, Pointee::Elements(p))
+            | Type::Ref(_, Pointee::Value(p))
             | Type::Task(p)
             | Type::Thread(p) => go(enums, pointees, labels, pointees[p], out, seen),
-            Type::Str | Type::StrMut => {}
+            Type::Ref(_, Pointee::Text) => {}
             Type::Annotated(_, label) => {
                 if let Some(name) = labels.get(label as usize).filter(|label| !label.is_empty()) {
                     out.insert(name.clone());
@@ -1351,7 +1379,10 @@ impl Checker<'_> {
     /// Values that move instead of being copied.
     fn moves(&self, ty: Type) -> bool {
         ty.is_mut_slice()
-            || matches!(ty, Type::RefMut(_) | Type::Atomic)
+            || matches!(
+                ty,
+                Type::Ref(RefKind::Exclusive, Pointee::Value(_)) | Type::Atomic
+            )
             || owns(ty, self.owned, self.unions, self.pointees)
             || is_linear(
                 ty,
@@ -1398,7 +1429,7 @@ impl Checker<'_> {
     /// labels.
     fn referent(&self, ty: Type) -> Option<Type> {
         match ty {
-            Type::Ref(p) | Type::RefMut(p) => Some(self.pointees[p]),
+            Type::Ref(_, Pointee::Value(p)) => Some(self.pointees[p]),
             Type::Annotated(p, _) => self.referent(self.pointees[p]),
             _ => None,
         }
@@ -1610,7 +1641,7 @@ impl Checker<'_> {
                 // Passing `&holder` to a helper therefore cannot outlive the
                 // storage behind `holder`'s reference fields.
                 let mut origins = BTreeSet::from([*slot]);
-                if matches!(expr.ty, Type::Ref(_))
+                if matches!(expr.ty, Type::Ref(RefKind::Shared, Pointee::Value(_)))
                     && self.is_carrier_type(self.locals[*slot].ty)
                     && let Some(provenance) = &self.record_sources[*slot]
                 {
@@ -1620,7 +1651,7 @@ impl Checker<'_> {
                 }
                 Loan {
                     origins,
-                    mutable: matches!(expr.ty, Type::RefMut(_)),
+                    mutable: matches!(expr.ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_))),
                     splits: SplitLabels::default(),
                     lifetime: None,
                     field: self.projection_field(expr),
@@ -1668,7 +1699,10 @@ impl Checker<'_> {
                 } else {
                     Loan {
                         origins: BTreeSet::from([*slot]),
-                        mutable: matches!(expr.ty, Type::RefMut(_)),
+                        mutable: matches!(
+                            expr.ty,
+                            Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                        ),
                         splits: SplitLabels::default(),
                         lifetime: self.reference_lifetimes[*slot].clone(),
                         field: None,
@@ -1778,7 +1812,7 @@ impl Checker<'_> {
             }
             ExprKind::BorrowPlace(place) => {
                 let mut loan = self.place_loan(place);
-                loan.mutable = matches!(expr.ty, Type::RefMut(_));
+                loan.mutable = matches!(expr.ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)));
                 loan
             }
             ExprKind::Coerce { value, .. } | ExprKind::AbortCall { call: value, .. } => {
@@ -1918,7 +1952,8 @@ impl Checker<'_> {
             } else if field_ty.is_ref() {
                 let declared = layout.field_lifetimes[index].clone();
                 let loan = self.view_loan(expr);
-                let mutable_field = matches!(field_ty, Type::RefMut(_));
+                let mutable_field =
+                    matches!(field_ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)));
                 if loan.mutable != mutable_field {
                     return Err(Diagnostic::new(
                         expr.span,
@@ -2071,7 +2106,9 @@ impl Checker<'_> {
     /// record elements.
     fn element_carries_borrow(&self, ty: Type) -> bool {
         match ty {
-            Type::Annotated(..) | Type::Ref(_) | Type::RefMut(_) | Type::Str => true,
+            Type::Annotated(..)
+            | Type::Ref(_, Pointee::Value(_))
+            | Type::Ref(RefKind::Shared, Pointee::Text) => true,
             Type::Enum(id) | Type::Variants(id, _) if self.enums[id].borrowed => true,
             Type::Box(p)
             | Type::ArenaBox(p)
@@ -2458,10 +2495,8 @@ impl Checker<'_> {
                 return false;
             }
             match ty {
-                Type::Ref(_)
-                | Type::RefMut(_)
-                | Type::Slice(_)
-                | Type::SliceMut(_)
+                Type::Ref(_, Pointee::Value(_))
+                | Type::Ref(_, Pointee::Elements(_))
                 | Type::Fn(_)
                 | Type::Once(_)
                 | Type::Multi(_)
@@ -3433,7 +3468,7 @@ impl Checker<'_> {
                     let lifetime = loan.lifetime.clone();
                     self.acquire_view(
                         *slot,
-                        matches!(ty, Type::RefMut(_)),
+                        matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_))),
                         loan.origins,
                         loan.splits,
                         loan.lifetime,
@@ -3801,7 +3836,7 @@ impl Checker<'_> {
                 }
             }
             ExprKind::Borrow(slot) | ExprKind::BorrowInit { slot, .. }
-                if matches!(expr.ty, Type::Ref(_))
+                if matches!(expr.ty, Type::Ref(RefKind::Shared, Pointee::Value(_)))
                     && self.is_carrier_type(self.locals[*slot].ty) =>
             {
                 // A shared `&record` also exposes the record's borrowed leaves.
@@ -4004,7 +4039,10 @@ impl Checker<'_> {
                     self.view_mut[*origin]
                 } else {
                     self.locals[*origin].ty.is_mut_slice()
-                        || matches!(self.locals[*origin].ty, Type::RefMut(_))
+                        || matches!(
+                            self.locals[*origin].ty,
+                            Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                        )
                 };
                 if (self.locals[*origin].ty.is_slice() || self.locals[*origin].ty.is_ref())
                     && !is_mut
@@ -4490,7 +4528,7 @@ impl Checker<'_> {
     fn parameter_is_mutable_capability(&self, slot: usize) -> Result<bool> {
         let ty = self.locals[slot].ty;
         Ok(ty.is_mut_slice()
-            || matches!(ty, Type::RefMut(_))
+            || matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)))
             || (self.is_carrier_type(ty)
                 && leaves_of(
                     self.enums,
@@ -4532,7 +4570,8 @@ impl Checker<'_> {
                 .get(slot)
                 .and_then(|name| name.as_ref())
                 .is_some_and(|name| self.lifetime_carried_at(Some(name), lifetime, variance))
-                && (!mutable || matches!(local.ty, Type::RefMut(_))));
+                && (!mutable
+                    || matches!(local.ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)))));
         }
         if local.ty.is_view() {
             return Ok(self
@@ -4826,7 +4865,10 @@ impl Checker<'_> {
                 .lifetime
                 .clone()
                 .or_else(|| Some(self.anonymous_lifetime(&origins)));
-            let mutable = matches!(self.locals[slot].ty, Type::RefMut(_));
+            let mutable = matches!(
+                self.locals[slot].ty,
+                Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+            );
             let field = loan.field.clone();
             // An element reference into one side of a checked split keeps
             // that side's label, so references into opposite sides coexist.
@@ -4903,7 +4945,7 @@ impl Checker<'_> {
                     | Type::Vec(_)
             );
         if owner {
-            if matches!(reference, Type::RefMut(_)) {
+            if matches!(reference, Type::Ref(RefKind::Exclusive, Pointee::Value(_))) {
                 if self.loans.contains(&slot)
                     || self.temporary_shared.contains(&slot)
                     || self.temporary_exclusive.contains(&slot)
@@ -5012,7 +5054,8 @@ impl Checker<'_> {
         }
         let origins = self.view_origins(expr);
         let splits = self.split_labels(expr);
-        let mutable = expr.ty.is_mut_slice() || matches!(expr.ty, Type::RefMut(_));
+        let mutable = expr.ty.is_mut_slice()
+            || matches!(expr.ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)));
         // A borrowed place (`&mut o.x`) covers exactly that field path.
         let field = match &expr.kind {
             ExprKind::BorrowPlace(place) => self.place_loan(place).field,
@@ -5023,7 +5066,7 @@ impl Checker<'_> {
         // the reference a shared leaf can be read or replaced, never written.
         // Every leaf of the referent is lent for the call too, including the
         // leaves of a record reached through a stored `&mut` reference.
-        if matches!(expr.ty, Type::RefMut(_))
+        if matches!(expr.ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)))
             && self
                 .referent(expr.ty)
                 .is_some_and(|referent| self.is_carrier_type(referent))
@@ -5307,7 +5350,7 @@ impl Checker<'_> {
         // references (`&Box`/`&Vec`/`&Bytes`) do escape lexically and retain
         // their loan until their checked last use.
         let borrowing_value = block.ty.is_slice()
-            || matches!(block.ty, Type::Ref(_) | Type::RefMut(_))
+            || matches!(block.ty, Type::Ref(_, Pointee::Value(_)))
             || self.is_carrier_type(block.ty);
         if !borrowing_value {
             self.loans = entry_loans;
@@ -5529,7 +5572,7 @@ impl Checker<'_> {
                 self.place_borrow = old_place_borrow;
                 self.slice_place_root = old_root;
                 checked?;
-                let mutable = matches!(expr.ty, Type::RefMut(_));
+                let mutable = matches!(expr.ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)));
                 let loan = self.place_loan(place);
                 if loan.origins.is_empty() {
                     return Err(Diagnostic::new(
@@ -5599,7 +5642,10 @@ impl Checker<'_> {
                 checked?;
             }
             ExprKind::DerefWrite(reference, value) => {
-                if !matches!(reference.ty, Type::RefMut(_)) {
+                if !matches!(
+                    reference.ty,
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                ) {
                     return Err(Diagnostic::new(
                         expr.span,
                         "internal error: dereference write requires an exclusive reference",
@@ -5785,7 +5831,7 @@ impl Checker<'_> {
                     self.check_return_reference(
                         &origins,
                         lifetime.as_deref(),
-                        matches!(value.ty, Type::RefMut(_)),
+                        matches!(value.ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_))),
                         expr.span,
                     )?;
                 } else if self.is_carrier_type(value.ty) {
@@ -5853,7 +5899,10 @@ impl Checker<'_> {
                 }
             }
             ExprKind::BoxWrite(reference, value) => {
-                if !matches!(reference.ty, Type::RefMut(_)) {
+                if !matches!(
+                    reference.ty,
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                ) {
                     return Err(Diagnostic::new(
                         expr.span,
                         "internal error: box write requires an exclusive '&mut Box<T>' reference",
@@ -5869,7 +5918,8 @@ impl Checker<'_> {
                     // shortened read label must never weaken the storage
                     // contract, and a missing provenance leaf must not skip the
                     // check.
-                    let Type::RefMut(pointer) = reference.ty else {
+                    let Type::Ref(RefKind::Exclusive, Pointee::Value(pointer)) = reference.ty
+                    else {
                         return Err(Diagnostic::new(
                             expr.span,
                             "internal error: box write requires an exclusive '&mut Box<T>' reference",
@@ -5932,7 +5982,8 @@ impl Checker<'_> {
                 } else if self.element_carries_borrow(value.ty)
                     && let Some(loan) = self.reference_element_loan(value)
                 {
-                    let Type::RefMut(pointer) = reference.ty else {
+                    let Type::Ref(RefKind::Exclusive, Pointee::Value(pointer)) = reference.ty
+                    else {
                         return Err(Diagnostic::new(
                             expr.span,
                             "internal error: box write requires an exclusive '&mut Box<T>' reference",
@@ -6052,7 +6103,10 @@ impl Checker<'_> {
                 self.expr(reference)?;
             }
             ExprKind::RefAssign(reference, _, value) => {
-                if !matches!(reference.ty, Type::RefMut(_)) {
+                if !matches!(
+                    reference.ty,
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                ) {
                     return Err(Diagnostic::new(
                         expr.span,
                         "internal error: field assignment requires an exclusive '&mut Record' reference",
@@ -6500,7 +6554,10 @@ impl Checker<'_> {
                                     vec![crate::runtime_types::BorrowLeaf {
                                         path: vec![],
                                         lifetime: borrows.parameters.get(i).cloned().flatten(),
-                                        mutable: matches!(ty, Type::RefMut(_)),
+                                        mutable: matches!(
+                                            ty,
+                                            Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                                        ),
                                         variance: crate::variance::SignSet::POSITIVE,
                                     }]
                                 } else {
@@ -6527,7 +6584,10 @@ impl Checker<'_> {
                         } else if signature.result.is_ref() {
                             CallResult::Reference {
                                 lifetime: borrows.result.clone(),
-                                mutable: matches!(signature.result, Type::RefMut(_)),
+                                mutable: matches!(
+                                    signature.result,
+                                    Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                                ),
                             }
                         } else if self.is_carrier_type(signature.result) {
                             CallResult::Record(
@@ -6827,8 +6887,11 @@ impl Checker<'_> {
                     for capture in &borrowed {
                         let capture_origins = self.view_origins(capture);
                         let labels = self.split_labels(capture);
-                        let capture_mut =
-                            capture.ty.is_mut_slice() || matches!(capture.ty, Type::RefMut(_));
+                        let capture_mut = capture.ty.is_mut_slice()
+                            || matches!(
+                                capture.ty,
+                                Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                            );
                         let capture_field = if capture.ty.is_ref() {
                             None
                         } else {
@@ -7199,7 +7262,7 @@ impl Checker<'_> {
                 // when a destructuring let lowers the rest of the block here.
                 // A borrowed DynArray scrutinee likewise transfers its loan to
                 // the element-reference bindings, which are views of their own.
-                let borrowed_array = matches!(scrutinee, Type::Ref(pointer) | Type::RefMut(pointer)
+                let borrowed_array = matches!(scrutinee, Type::Ref(_, Pointee::Value(pointer))
                     if self.pointees[pointer]
                         .layout()
                         .is_some_and(|id| self.enums[id].dynamic_array.is_some()));
@@ -7212,7 +7275,9 @@ impl Checker<'_> {
                 // likewise moves to the exclusive bindings, whose own views
                 // keep the array suspended until their last use. Keeping it
                 // would reject disjoint borrows of those bindings.
-                if borrowed_array && matches!(scrutinee, Type::RefMut(_)) {
+                if borrowed_array
+                    && matches!(scrutinee, Type::Ref(RefKind::Exclusive, Pointee::Value(_)))
+                {
                     self.exclusive_loans = entry_exclusive_loans;
                 }
                 let mut joined: Option<Vec<bool>> = None;

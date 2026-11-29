@@ -85,7 +85,7 @@ impl Checker<'_, '_> {
                         let pointer = c.types.pointer(record);
                         let borrow = Expr {
                             kind: ExprKind::Borrow(slot),
-                            ty: Type::RefMut(pointer),
+                            ty: Type::Ref(RefKind::Exclusive, Pointee::Value(pointer)),
                             span: left.span,
                             resource: None,
                         };
@@ -116,7 +116,10 @@ impl Checker<'_, '_> {
                         "field assignment requires an exclusive '&mut Record' receiver",
                     ));
                 };
-                if !matches!(reference.ty, Type::RefMut(_)) {
+                if !matches!(
+                    reference.ty,
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                ) {
                     return Err(Diagnostic::new(
                         left.span,
                         "cannot write through a shared reference; the receiver must be an exclusive '&mut Record'",
@@ -204,7 +207,10 @@ impl Checker<'_, '_> {
                         "assignment through '*' requires a reference",
                     ));
                 };
-                if !matches!(reference.ty, Type::RefMut(_)) {
+                if !matches!(
+                    reference.ty,
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                ) {
                     return Err(Diagnostic::new(
                         left.span,
                         "cannot write through a shared reference; the operand must be an exclusive '&mut T'",

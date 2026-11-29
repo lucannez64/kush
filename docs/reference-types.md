@@ -69,6 +69,26 @@ pointees[p] = a sized type T  |  Elements(e) (the unsized [E])  |  Text (the uns
 
 The type carries no lifetime. Lifetimes live in region slots (section 3).
 
+### As built: REF-TYPE-CTOR
+
+The kind of pointee is in the constructor, not in the pointee table:
+
+```text
+Type::Ref(RefKind, Pointee)      RefKind = Shared | Exclusive
+Pointee = Value(p) | Elements(e) | Text
+```
+
+- `Value(p)` points to `pointees[p]`, and `Elements(e)` to elements of type
+  `pointees[e]`.
+- `Type` stays `Copy` and flat, and the old forms map one to one: `Ref(p)`
+  is `Ref(Shared, Value(p))`, `SliceMut(e)` is `Ref(Exclusive, Elements(e))`,
+  `StrMut` is `Ref(Exclusive, Text)`, and so on.
+- So the change was a mechanical rewrite of all 566 uses. A pattern over
+  both kinds is `Ref(_, Value(p))`.
+- The existing helpers (`is_ref`, `is_view`, `is_text`, `is_mut_slice`) are
+  unchanged.
+- Behavior is unchanged: the whole suite passes as before.
+
 ## 3. Lifetimes as region slots
 
 Every type has an ordered list of **region slots**. The list is a pure

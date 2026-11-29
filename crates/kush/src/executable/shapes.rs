@@ -187,7 +187,7 @@ impl FirstUse<'_> {
 
 /// Types a shaped variable may be fixed to: the ones `unify` itself binds.
 fn bindable(ty: Type) -> bool {
-    ty != Type::Never && !matches!(ty, Type::Ref(_) | Type::RefMut(_)) && !ty.is_view()
+    ty != Type::Never && !matches!(ty, Type::Ref(_, Pointee::Value(_))) && !ty.is_view()
 }
 
 impl Checker<'_, '_> {

@@ -102,7 +102,7 @@ impl Checker<'_, '_> {
             })?;
             let ty = self.locals[slot].ty;
             if ty.is_text() {
-                if mutable && ty == Type::Str {
+                if mutable && ty == Type::Ref(RefKind::Shared, Pointee::Text) {
                     return Err(Diagnostic::new(
                         value.span,
                         "cannot create an exclusive '&mut str' view from a shared '&str'; shared text cannot be upgraded",
@@ -151,9 +151,9 @@ impl Checker<'_, '_> {
                     Expr {
                         kind: ExprKind::Borrow(slot),
                         ty: if mutable {
-                            Type::RefMut(owner)
+                            Type::Ref(RefKind::Exclusive, Pointee::Value(owner))
                         } else {
-                            Type::Ref(owner)
+                            Type::Ref(RefKind::Shared, Pointee::Value(owner))
                         },
                         span: value.span,
                         resource: None,
@@ -168,7 +168,7 @@ impl Checker<'_, '_> {
                 (
                     Expr {
                         kind: ExprKind::Borrow(slot),
-                        ty: Type::Ref(owner),
+                        ty: Type::Ref(RefKind::Shared, Pointee::Value(owner)),
                         span: value.span,
                         resource: None,
                     },
@@ -180,7 +180,10 @@ impl Checker<'_, '_> {
                 (
                     Expr {
                         kind: ExprKind::Borrow(slot),
-                        ty: Type::Ref(self.types.pointer(Type::Bytes)),
+                        ty: Type::Ref(
+                            RefKind::Shared,
+                            Pointee::Value(self.types.pointer(Type::Bytes)),
+                        ),
                         span: value.span,
                         resource: None,
                     },
@@ -193,7 +196,7 @@ impl Checker<'_, '_> {
                     value.span,
                     "String does not support byte slicing; use String.byte_at or String.scalar_at, convert explicitly with String.as_bytes, or borrow text with String.as_str / String.substr",
                 ));
-            } else if let Type::SliceMut(pointer) = ty {
+            } else if let Type::Ref(RefKind::Exclusive, Pointee::Elements(pointer)) = ty {
                 // A mutable view may be narrowed to a shared or exclusive
                 // child. Ownership checking records the parent capability and
                 // rejects shared-to-mutable upgrades.
@@ -208,7 +211,7 @@ impl Checker<'_, '_> {
                     None,
                     None,
                 )
-            } else if let Type::Slice(pointer) = ty {
+            } else if let Type::Ref(RefKind::Shared, Pointee::Elements(pointer)) = ty {
                 if mutable {
                     return Err(Diagnostic::new(
                         value.span,
@@ -327,9 +330,9 @@ impl Checker<'_, '_> {
         }
         let pointer = self.types.pointer(element);
         let ty = if mutable {
-            Type::SliceMut(pointer)
+            Type::Ref(RefKind::Exclusive, Pointee::Elements(pointer))
         } else {
-            Type::Slice(pointer)
+            Type::Ref(RefKind::Shared, Pointee::Elements(pointer))
         };
         let value = Expr {
             kind: ExprKind::Slice {
@@ -367,7 +370,13 @@ impl Checker<'_, '_> {
         span: Span,
         expected: Option<Type>,
     ) -> Result<Expr> {
-        if mutable && !matches!(base.ty, Type::StrMut | Type::RefMut(_)) {
+        if mutable
+            && !matches!(
+                base.ty,
+                Type::Ref(RefKind::Exclusive, Pointee::Text)
+                    | Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+            )
+        {
             return Err(Diagnostic::new(
                 base.span,
                 "an exclusive '&mut str' view needs an exclusive '&mut String' or '&mut str' source; shared text cannot be upgraded",
@@ -404,7 +413,11 @@ impl Checker<'_, '_> {
                 text: true,
                 field: None,
             },
-            ty: if mutable { Type::StrMut } else { Type::Str },
+            ty: if mutable {
+                Type::Ref(RefKind::Exclusive, Pointee::Text)
+            } else {
+                Type::Ref(RefKind::Shared, Pointee::Text)
+            },
             span,
             resource: None,
         };
@@ -491,7 +504,7 @@ impl Checker<'_, '_> {
                 ),
             ));
         };
-        let mutable_view = first.ty == Type::SliceMut(pointer);
+        let mutable_view = first.ty == Type::Ref(RefKind::Exclusive, Pointee::Elements(pointer));
         if name == "Slice.set" && !mutable_view {
             return Err(Diagnostic::new(
                 first.span,

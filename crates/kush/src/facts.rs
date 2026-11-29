@@ -866,13 +866,25 @@ impl Facts {
             // paths of the reference's root. `&local` is the local itself.
             ExprKind::Local(slot) | ExprKind::Peek(slot) | ExprKind::Move(slot)
                 if !self.opaque.contains(slot)
-                    && matches!(expr.ty, crate::executable::Type::Ref(_)) =>
+                    && matches!(
+                        expr.ty,
+                        crate::executable::Type::Ref(
+                            crate::executable::RefKind::Shared,
+                            crate::executable::Pointee::Value(_)
+                        )
+                    ) =>
             {
                 Some(self.local_root(*slot))
             }
             ExprKind::Borrow(slot)
                 if !self.opaque.contains(slot)
-                    && matches!(expr.ty, crate::executable::Type::Ref(_)) =>
+                    && matches!(
+                        expr.ty,
+                        crate::executable::Type::Ref(
+                            crate::executable::RefKind::Shared,
+                            crate::executable::Pointee::Value(_)
+                        )
+                    ) =>
             {
                 Some(self.local_root(*slot))
             }

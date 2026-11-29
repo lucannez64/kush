@@ -1,4 +1,5 @@
 //! Bounded pattern-matrix usefulness checking. Guards never contribute rows.
+use crate::executable::Pointee;
 use crate::{
     Diagnostic, Span,
     executable::{Pattern, Type},
@@ -254,14 +255,11 @@ fn useful(
             | Type::AllocatorContext
             | Type::AllocBox(_)
             | Type::AllocVec(_)
-            | Type::Ref(_)
-            | Type::RefMut(_)
+            | Type::Ref(_, Pointee::Value(_))
             | Type::Annotated(_, _)
             | Type::Vec(_)
-            | Type::Slice(_)
-            | Type::SliceMut(_)
-            | Type::Str
-            | Type::StrMut
+            | Type::Ref(_, Pointee::Elements(_))
+            | Type::Ref(_, Pointee::Text)
             | Type::Fn(_)
             | Type::Once(_)
             | Type::Multi(_)

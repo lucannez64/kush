@@ -13,6 +13,7 @@
 use super::*;
 use crate::Diagnostic;
 use crate::evaluate::MemoryStats;
+use crate::executable::Pointee;
 use std::io::{Read, Write};
 use std::rc::Rc;
 
@@ -2117,7 +2118,7 @@ impl MachineArgs<'_, '_, '_> {
         let buffer = |ty: Type| matches!(ty, Type::Bytes | Type::String);
         match self.types.get(index)?.full() {
             ty if buffer(ty) => Some(self.values[index]),
-            Type::Ref(pointee) | Type::RefMut(pointee)
+            Type::Ref(_, Pointee::Value(pointee))
                 if buffer(self.machine.program.pointees[pointee].full()) =>
             {
                 Some(self.machine.memory.load(self.values[index], 1).ok()?[0])

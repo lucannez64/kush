@@ -479,8 +479,10 @@ impl Checker<'_, '_> {
                     ));
                 }
             };
-            if matches!(element, Type::RefMut(_) | Type::Never)
-                || matches!(element, Type::Annotated(_, _) if matches!(self.unannotate(element), Type::RefMut(_)))
+            if matches!(
+                element,
+                Type::Ref(RefKind::Exclusive, Pointee::Value(_)) | Type::Never
+            ) || matches!(element, Type::Annotated(_, _) if matches!(self.unannotate(element), Type::Ref(RefKind::Exclusive, Pointee::Value(_))))
                 || (element.is_view() && element.is_mut_slice())
             {
                 return Err(Diagnostic::new(
@@ -575,12 +577,12 @@ impl Checker<'_, '_> {
         }
         let mut borrowed_mutation = false;
         let buffer = match (name, first.ty) {
-            ("Bytes.at", Type::Ref(p) | Type::RefMut(p))
+            ("Bytes.at", Type::Ref(_, Pointee::Value(p)))
                 if self.types.pointees[p] == Type::Bytes =>
             {
                 Type::Bytes
             }
-            ("Vec.len" | "Vec.get" | "Vec.at", Type::Ref(p) | Type::RefMut(p))
+            ("Vec.len" | "Vec.get" | "Vec.at", Type::Ref(_, Pointee::Value(p)))
                 if matches!(self.types.pointees[p], Type::Vec(_)) =>
             {
                 self.types.pointees[p]
@@ -591,7 +593,7 @@ impl Checker<'_, '_> {
             ) => first.ty,
             (
                 "Vec.push" | "Vec.set" | "Vec.clear" | "Vec.reserve" | "Vec.replace",
-                Type::RefMut(p),
+                Type::Ref(RefKind::Exclusive, Pointee::Value(p)),
             ) if matches!(self.types.pointees[p], Type::Vec(_)) => {
                 borrowed_mutation = true;
                 self.types.pointees[p]
@@ -909,7 +911,7 @@ impl Checker<'_, '_> {
                 ),
             ));
         }
-        if matches!(target, Type::Ref(_) | Type::RefMut(_) | Type::Never) || target.is_view() {
+        if matches!(target, Type::Ref(_, Pointee::Value(_)) | Type::Never) || target.is_view() {
             return Err(Diagnostic::new(
                 span,
                 "vector elements must be concrete runtime values, not references, slice views, or Never",
@@ -1172,7 +1174,7 @@ impl Checker<'_, '_> {
     /// chain results. Linear obligations, views, task handles, and `Never`
     /// cannot be moved through an in-place element slot.
     pub(super) fn vec_map_chain_payload(&self, ty: Type, span: Span, position: &str) -> Result<()> {
-        if matches!(ty, Type::Ref(_) | Type::RefMut(_) | Type::Never) || ty.is_view() {
+        if matches!(ty, Type::Ref(_, Pointee::Value(_)) | Type::Never) || ty.is_view() {
             return Err(Diagnostic::new(
                 span,
                 format!(

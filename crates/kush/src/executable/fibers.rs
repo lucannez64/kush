@@ -226,7 +226,9 @@ impl Checker<'_, '_> {
         }
         let fiber = self.expr(&arguments[0])?;
         let parts = match fiber.ty {
-            Type::RefMut(pointer) => self.types.fiber_parts(self.types.pointees[pointer]),
+            Type::Ref(RefKind::Exclusive, Pointee::Value(pointer)) => {
+                self.types.fiber_parts(self.types.pointees[pointer])
+            }
             _ => None,
         };
         let Some((request, reply, body)) = parts else {

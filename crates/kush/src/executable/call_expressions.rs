@@ -73,7 +73,9 @@ impl Checker<'_, '_> {
                     let vec_replace = name == "replace"
                         && c.place_type(value).is_some_and(|ty| {
                             let ty = match ty {
-                                Type::RefMut(pointer) => c.types.pointees[pointer],
+                                Type::Ref(RefKind::Exclusive, Pointee::Value(pointer)) => {
+                                    c.types.pointees[pointer]
+                                }
                                 ty => ty,
                             };
                             matches!(ty, Type::Vec(_))
@@ -429,7 +431,7 @@ impl Checker<'_, '_> {
                         }
                         if crate::runtime_types::has_borrow(c.types, arg.ty)
                             && !arg.ty.is_ref()
-                            && arg.ty != Type::Str
+                            && arg.ty != Type::Ref(RefKind::Shared, Pointee::Text)
                             && !crate::runtime_types::is_borrowed_record(c.types, arg.ty)
                         {
                             return Err(Diagnostic::new(
@@ -458,7 +460,7 @@ impl Checker<'_, '_> {
                         (ExprKind::BoxTake(Box::new(arg)), ty)
                     }
                     "Box.read" => {
-                        let (Type::Ref(index) | Type::RefMut(index)) = arg.ty else {
+                        let Type::Ref(_, Pointee::Value(index)) = arg.ty else {
                             return Err(Diagnostic::new(
                                 span,
                                 "Box.read requires a &Box<T> or &mut Box<T>",
@@ -471,7 +473,10 @@ impl Checker<'_, '_> {
                             ));
                         };
                         let payload = c.types.pointees[inner];
-                        if matches!(c.unannotate(payload), Type::RefMut(_)) {
+                        if matches!(
+                            c.unannotate(payload),
+                            Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                        ) {
                             return Err(Diagnostic::new(
                                 span,
                                 "Box.read cannot copy an exclusive reference element; move it out with Box.take",
@@ -481,7 +486,7 @@ impl Checker<'_, '_> {
                         (ExprKind::BoxRead(Box::new(arg)), ty)
                     }
                     "Box.set" => {
-                        let Type::RefMut(index) = arg.ty else {
+                        let Type::Ref(RefKind::Exclusive, Pointee::Value(index)) = arg.ty else {
                             return Err(Diagnostic::new(
                                 span,
                                 "Box.set requires an exclusive &mut Box<T>",
@@ -510,7 +515,7 @@ impl Checker<'_, '_> {
                         )
                     }
                     _ => {
-                        if matches!(arg.ty, Type::Ref(_) | Type::RefMut(_)) {
+                        if matches!(arg.ty, Type::Ref(_, Pointee::Value(_))) {
                             return Err(Diagnostic::new(
                                 span,
                                 "drop consumes owned/copy values, not borrowed handles",
@@ -555,7 +560,13 @@ impl Checker<'_, '_> {
                             if matches!(op, IoOp::ReadAll | IoOp::ReadLine | IoOp::ReadChunk) {
                                 vec![Type::Stdin, Type::Bytes]
                             } else {
-                                vec![Type::Stdout, Type::Ref(c.types.pointer(Type::Bytes))]
+                                vec![
+                                    Type::Stdout,
+                                    Type::Ref(
+                                        RefKind::Shared,
+                                        Pointee::Value(c.types.pointer(Type::Bytes)),
+                                    ),
+                                ]
                             };
                         (Target::Io(op, Some(shape)), parameters, result, IO)
                     }
@@ -578,7 +589,10 @@ impl Checker<'_, '_> {
                     ));
                 }
                 let bytes = Type::Bytes;
-                let borrowed = Type::Ref(c.types.pointer(Type::Bytes));
+                let borrowed = Type::Ref(
+                    RefKind::Shared,
+                    Pointee::Value(c.types.pointer(Type::Bytes)),
+                );
                 let parameters = match op {
                     HostOp::FsRead | HostOp::FsList => vec![borrowed, bytes],
                     HostOp::FsWrite
@@ -602,14 +616,14 @@ impl Checker<'_, '_> {
                     HostOp::ProcRun => vec![
                         borrowed,
                         borrowed,
-                        Type::RefMut(c.types.pointer(bytes)),
+                        Type::Ref(RefKind::Exclusive, Pointee::Value(c.types.pointer(bytes))),
                         Type::I64,
                     ],
                     HostOp::NetTcpExchange => vec![
                         borrowed,
                         Type::I64,
                         borrowed,
-                        Type::RefMut(c.types.pointer(bytes)),
+                        Type::Ref(RefKind::Exclusive, Pointee::Value(c.types.pointer(bytes))),
                         Type::I64,
                     ],
                     HostOp::OsStrerror => vec![Type::I64, bytes],
@@ -631,7 +645,10 @@ impl Checker<'_, '_> {
                 let (result, shape) = c.types.result_type(ok, Type::I64, span)?;
                 (Target::Host(op, shape), parameters, result, IO)
             } else if let Some(op) = bytes_op {
-                let borrowed = Type::Ref(c.types.pointer(Type::Bytes));
+                let borrowed = Type::Ref(
+                    RefKind::Shared,
+                    Pointee::Value(c.types.pointer(Type::Bytes)),
+                );
                 let parameters = match op {
                     BytesOp::Clear => vec![Type::Bytes],
                     BytesOp::WithCapacity => vec![Type::I64],

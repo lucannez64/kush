@@ -83,7 +83,9 @@ impl Checker<'_, '_> {
                 )
                 .with_note(local.span, "joined borrowed result declared here"));
             }
-            if self.parameter_lengths.contains_key(slot) && matches!(ty, Type::RefMut(_)) {
+            if self.parameter_lengths.contains_key(slot)
+                && matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)))
+            {
                 return Err(Diagnostic::new(
                     span,
                     "a lambda cannot capture a parameter that keeps 'len >= N'; the closure could shorten it",
@@ -247,7 +249,10 @@ impl Checker<'_, '_> {
                     (
                         label.clone(),
                         parameters[index].is_mut_slice()
-                            || matches!(parameters[index], Type::RefMut(_)),
+                            || matches!(
+                                parameters[index],
+                                Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                            ),
                     )
                 })
             })
@@ -467,7 +472,9 @@ impl Checker<'_, '_> {
                     "the lambda reference result is not outlived by any reference parameter or borrowed field",
                 ));
             }
-            if matches!(result, Type::RefMut(_)) && !sources.iter().any(|mutable| *mutable) {
+            if matches!(result, Type::Ref(RefKind::Exclusive, Pointee::Value(_)))
+                && !sources.iter().any(|mutable| *mutable)
+            {
                 return Err(Diagnostic::new(
                     lambda.result.span,
                     "an exclusive reference result requires an exclusive reference parameter or exclusive borrowed field",
@@ -1354,15 +1361,16 @@ impl Checker<'_, '_> {
                 continue;
             }
             match ty {
-                Type::RefMut(p) | Type::SliceMut(p) => {
+                Type::Ref(RefKind::Exclusive, Pointee::Value(p))
+                | Type::Ref(RefKind::Exclusive, Pointee::Elements(p)) => {
                     if self.contains_callable(self.types.pointees[p]) {
                         return true;
                     }
                 }
                 Type::Box(p)
                 | Type::Vec(p)
-                | Type::Ref(p)
-                | Type::Slice(p)
+                | Type::Ref(RefKind::Shared, Pointee::Value(p))
+                | Type::Ref(RefKind::Shared, Pointee::Elements(p))
                 | Type::ArenaBox(p)
                 | Type::AllocBox(p)
                 | Type::AllocVec(p)
@@ -1400,10 +1408,8 @@ impl Checker<'_, '_> {
                 | Type::ArenaBox(p)
                 | Type::AllocBox(p)
                 | Type::AllocVec(p)
-                | Type::Ref(p)
-                | Type::RefMut(p)
-                | Type::Slice(p)
-                | Type::SliceMut(p)
+                | Type::Ref(_, Pointee::Value(p))
+                | Type::Ref(_, Pointee::Elements(p))
                 | Type::Annotated(p, _) => pending.push(self.types.pointees[p]),
                 Type::Enum(id) | Type::Variants(id, _) => {
                     for variant in &self.types.enums[id].variants {

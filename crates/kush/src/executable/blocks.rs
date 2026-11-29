@@ -120,7 +120,7 @@ impl Checker<'_, '_> {
         {
             let slot = self.slot(arguments[0].span)?;
             match self.locals[slot].ty {
-                Type::SliceMut(_) => (slot, None),
+                Type::Ref(RefKind::Exclusive, Pointee::Elements(_)) => (slot, None),
                 other => {
                     return Err(Diagnostic::new(
                         arguments[0].span,
@@ -144,7 +144,7 @@ impl Checker<'_, '_> {
             } if matches!(operand.kind, ast::ExprKind::Slice { .. })
         ) {
             let checked = self.expr(&arguments[0])?;
-            let Type::SliceMut(_) = checked.ty else {
+            let Type::Ref(RefKind::Exclusive, Pointee::Elements(_)) = checked.ty else {
                 return Err(Diagnostic::new(
                     arguments[0].span,
                     "Slice.split_at_mut requires an exclusive '&mut [T]' receiver",
@@ -158,7 +158,8 @@ impl Checker<'_, '_> {
                 "Slice.split_at_mut receiver must be a mutable slice-view local or an explicit '&mut owner[..]' / '&mut parent[..]' reborrow",
             ));
         };
-        let Type::SliceMut(pointer) = self.locals[parent_slot].ty else {
+        let Type::Ref(RefKind::Exclusive, Pointee::Elements(pointer)) = self.locals[parent_slot].ty
+        else {
             unreachable!("split parent was checked as an exclusive slice")
         };
         let element = self.types.pointees[pointer];
@@ -183,7 +184,7 @@ impl Checker<'_, '_> {
         let mid_slot = self.fresh_local(arguments[1].span, Type::I64)?;
         let group = self.next_split;
         self.next_split += 1;
-        let view_ty = Type::SliceMut(pointer);
+        let view_ty = Type::Ref(RefKind::Exclusive, Pointee::Elements(pointer));
         let left_slot = self.bind(left_name.span, view_ty, false)?;
         let right_slot = self.bind(right_name.span, view_ty, false)?;
         let base = |span: Span| Expr {
@@ -1065,7 +1066,8 @@ impl Checker<'_, '_> {
     pub(super) fn forget_mutable_borrows(&mut self, value: &Expr) {
         let mut roots = Vec::new();
         let mut visit = |e: &Expr| {
-            if (matches!(e.ty, Type::RefMut(_)) || e.ty.is_mut_slice())
+            if (matches!(e.ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)))
+                || e.ty.is_mut_slice())
                 && let Some(root) = place_root_slot(e)
             {
                 roots.push(root);

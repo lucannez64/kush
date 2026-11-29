@@ -21,6 +21,7 @@
 
 use super::loops::{address_taken, reverse_postorder, successors};
 use super::*;
+use crate::executable::Pointee;
 use crate::executable::{SliceOp, Target};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -122,7 +123,7 @@ impl Analysis<'_> {
             && !self.body.locals[local].temporary
             && matches!(
                 self.body.locals[local].ty,
-                Type::Slice(_) | Type::SliceMut(_)
+                Type::Ref(_, Pointee::Elements(_))
             ))
         .then_some(local)
     }

@@ -1265,8 +1265,10 @@ impl Checker<'_, '_> {
                 "cannot infer the element type of an empty vector; annotate it: let v: Vec<T> = [];",
             ));
         };
-        if matches!(element, Type::RefMut(_) | Type::Never)
-            || matches!(element, Type::Annotated(_, _) if matches!(self.unannotate(element), Type::RefMut(_)))
+        if matches!(
+            element,
+            Type::Ref(RefKind::Exclusive, Pointee::Value(_)) | Type::Never
+        ) || matches!(element, Type::Annotated(_, _) if matches!(self.unannotate(element), Type::Ref(RefKind::Exclusive, Pointee::Value(_))))
             || (element.is_view() && element.is_mut_slice())
         {
             return Err(Diagnostic::new(

@@ -18,6 +18,7 @@
 //! the line.
 
 use super::*;
+use crate::executable::{Pointee, RefKind};
 use crate::float::FloatKind;
 use std::fmt::Write;
 
@@ -149,8 +150,8 @@ const PLAIN_TYPES: [(&str, Type); 15] = [
     ("never", Type::Never),
     ("bytes", Type::Bytes),
     ("string", Type::String),
-    ("str", Type::Str),
-    ("strmut", Type::StrMut),
+    ("str", Type::Ref(RefKind::Shared, Pointee::Text)),
+    ("strmut", Type::Ref(RefKind::Exclusive, Pointee::Text)),
     ("stdin", Type::Stdin),
     ("stdout", Type::Stdout),
     ("atomic", Type::Atomic),
@@ -168,10 +169,10 @@ fn type_index(ty: Type) -> Option<(&'static str, usize)> {
         Type::DynObj(id) => ("dyn", id),
         Type::Box(id) => ("box", id),
         Type::Vec(id) => ("vec", id),
-        Type::Ref(id) => ("ref", id),
-        Type::RefMut(id) => ("refmut", id),
-        Type::Slice(id) => ("slice", id),
-        Type::SliceMut(id) => ("slicemut", id),
+        Type::Ref(RefKind::Shared, Pointee::Value(id)) => ("ref", id),
+        Type::Ref(RefKind::Exclusive, Pointee::Value(id)) => ("refmut", id),
+        Type::Ref(RefKind::Shared, Pointee::Elements(id)) => ("slice", id),
+        Type::Ref(RefKind::Exclusive, Pointee::Elements(id)) => ("slicemut", id),
         Type::Fn(id) => ("fn", id),
         Type::Once(id) => ("once", id),
         Type::Multi(id) => ("multi", id),
@@ -193,10 +194,10 @@ fn indexed_type(name: &str, id: usize) -> Option<Type> {
         "dyn" => Type::DynObj(id),
         "box" => Type::Box(id),
         "vec" => Type::Vec(id),
-        "ref" => Type::Ref(id),
-        "refmut" => Type::RefMut(id),
-        "slice" => Type::Slice(id),
-        "slicemut" => Type::SliceMut(id),
+        "ref" => Type::Ref(RefKind::Shared, Pointee::Value(id)),
+        "refmut" => Type::Ref(RefKind::Exclusive, Pointee::Value(id)),
+        "slice" => Type::Ref(RefKind::Shared, Pointee::Elements(id)),
+        "slicemut" => Type::Ref(RefKind::Exclusive, Pointee::Elements(id)),
         "fn" => Type::Fn(id),
         "once" => Type::Once(id),
         "multi" => Type::Multi(id),

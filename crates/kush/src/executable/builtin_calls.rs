@@ -738,7 +738,7 @@ impl Checker<'_, '_> {
             return Ok(first);
         } else if borrowed {
             match first.ty {
-                Type::Ref(p) | Type::RefMut(p) if self.types.pointees[p] == Type::String => first,
+                Type::Ref(_, Pointee::Value(p)) if self.types.pointees[p] == Type::String => first,
                 _ => {
                     return Err(Diagnostic::new(
                         first.span,
@@ -780,7 +780,7 @@ impl Checker<'_, '_> {
         match name {
             "String.as_str" => self.text_view_from_expr(first, None, None, false, span, expected),
             "String.as_mut_str" => {
-                if !matches!(first.ty, Type::RefMut(_)) {
+                if !matches!(first.ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_))) {
                     return Err(Diagnostic::new(
                         first.span,
                         "String.as_mut_str needs an exclusive '&mut String'; borrow a 'let mut' String local with &mut name",
@@ -990,7 +990,7 @@ impl Checker<'_, '_> {
             name,
             "Str.make_ascii_uppercase" | "Str.make_ascii_lowercase" | "Str.set_scalar"
         ) {
-            if first.ty != Type::StrMut {
+            if first.ty != Type::Ref(RefKind::Exclusive, Pointee::Text) {
                 return Err(Diagnostic::new(
                     first.span,
                     format!(

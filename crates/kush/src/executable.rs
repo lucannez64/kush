@@ -84,9 +84,13 @@ const PURE_HOST_SYMBOLS: &[&str] = &["kush_sys_cpu_features"];
 /// rather than guessed at the backend.
 fn foreign_value_supported(types: &Types<'_>, ty: Type) -> bool {
     match ty {
-        Type::Bool | Type::I64 | Type::Int(_) | Type::Float(_) | Type::Str => true,
+        Type::Bool
+        | Type::I64
+        | Type::Int(_)
+        | Type::Float(_)
+        | Type::Ref(RefKind::Shared, Pointee::Text) => true,
         Type::Enum(id) => types.enums[id].foreign.is_some(),
-        Type::Ref(pointer) => match types.pointees[pointer] {
+        Type::Ref(RefKind::Shared, Pointee::Value(pointer)) => match types.pointees[pointer] {
             Type::Enum(id) => types.enums[id].foreign.is_some(),
             Type::Bytes | Type::String => true,
             _ => false,
@@ -1694,7 +1698,7 @@ fn checked_exports(
             })
     }
     let scalar = |ty: Type| primitive(ty) || scalar_record(types, ty, 0);
-    let bytes_ref = |ty: Type| matches!(ty, Type::Ref(p) if types.pointees[p] == Type::Bytes);
+    let bytes_ref = |ty: Type| matches!(ty, Type::Ref(RefKind::Shared, Pointee::Value(p)) if types.pointees[p] == Type::Bytes);
     let mut exports: Vec<ExportedFunction> = Vec::new();
     // Generic functions have no instance until called, so check them here.
     for info in declared.values() {
@@ -2051,8 +2055,8 @@ fn check_program_pass(
         }
         if parameter.is_view()
             || result.is_view()
-            || matches!(parameter, Type::Ref(_) | Type::RefMut(_))
-            || matches!(result, Type::Ref(_) | Type::RefMut(_))
+            || matches!(parameter, Type::Ref(_, Pointee::Value(_)))
+            || matches!(result, Type::Ref(_, Pointee::Value(_)))
         {
             return Err(Diagnostic::new(
                 declaration.item.span,
@@ -3875,9 +3879,9 @@ fn checked_method_receiver(
                 ));
             }
             if *mutable {
-                Type::RefMut(types.pointer(self_key))
+                Type::Ref(RefKind::Exclusive, Pointee::Value(types.pointer(self_key)))
             } else {
-                Type::Ref(types.pointer(self_key))
+                Type::Ref(RefKind::Shared, Pointee::Value(types.pointer(self_key)))
             }
         }
         _ => self_key,
@@ -3914,14 +3918,17 @@ fn reference_reaches_type(types: &Types<'_>, ty: Type, target: Type, mutable: bo
     }
     // A slice view parameter backs a reference to one of its elements (or a
     // field inside one): `&s[i]` borrows the caller's storage behind `s`.
-    let (Type::Ref(pointer)
-    | Type::RefMut(pointer)
-    | Type::Slice(pointer)
-    | Type::SliceMut(pointer)) = ty
+    let (Type::Ref(_, Pointee::Value(pointer)) | Type::Ref(_, Pointee::Elements(pointer))) = ty
     else {
         return false;
     };
-    if mutable && !matches!(ty, Type::RefMut(_) | Type::SliceMut(_)) {
+    if mutable
+        && !matches!(
+            ty,
+            Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                | Type::Ref(RefKind::Exclusive, Pointee::Elements(_))
+        )
+    {
         return false;
     }
     contains(types, types.pointees[pointer], target, 0)
@@ -5629,11 +5636,14 @@ impl Checker<'_, '_> {
         let element_pointer = self.types.pointer(element);
         let (reference, view) = if exclusive {
             (
-                Type::RefMut(element_pointer),
-                Type::SliceMut(element_pointer),
+                Type::Ref(RefKind::Exclusive, Pointee::Value(element_pointer)),
+                Type::Ref(RefKind::Exclusive, Pointee::Elements(element_pointer)),
             )
         } else {
-            (Type::Ref(element_pointer), Type::Slice(element_pointer))
+            (
+                Type::Ref(RefKind::Shared, Pointee::Value(element_pointer)),
+                Type::Ref(RefKind::Shared, Pointee::Elements(element_pointer)),
+            )
         };
         let mut prefix = Vec::new();
         let mut suffix = Vec::new();
@@ -5765,7 +5775,7 @@ impl Checker<'_, '_> {
             return;
         };
         let owner = match base.ty {
-            Type::Ref(pointer) | Type::RefMut(pointer) => self.types.pointees[pointer],
+            Type::Ref(_, Pointee::Value(pointer)) => self.types.pointees[pointer],
             ty => ty,
         };
         let Some(binder) = owner
@@ -5795,7 +5805,7 @@ impl Checker<'_, '_> {
         span: Span,
     ) -> Result<Option<Expr>> {
         let array_ty = match base.ty {
-            Type::Ref(pointer) | Type::RefMut(pointer) => self.types.pointees[pointer],
+            Type::Ref(_, Pointee::Value(pointer)) => self.types.pointees[pointer],
             ty => ty,
         };
         let Some(binder) = array_ty
@@ -5808,7 +5818,7 @@ impl Checker<'_, '_> {
             .dynamic_array
             .expect("runtime arrays use the DynArray layout");
         let array = match (&base.kind, base.ty) {
-            (ExprKind::Peek(slot), Type::Ref(_)) => Expr {
+            (ExprKind::Peek(slot), Type::Ref(RefKind::Shared, Pointee::Value(_))) => Expr {
                 kind: ExprKind::Local(*slot),
                 ty: base.ty,
                 span: base.span,
@@ -5816,15 +5826,20 @@ impl Checker<'_, '_> {
             },
             // An exclusive reference is read without being moved: the read
             // reborrows it as shared for this one element copy.
-            (ExprKind::Peek(slot), Type::RefMut(pointer)) => Expr {
-                kind: ExprKind::Peek(*slot),
-                ty: Type::Ref(pointer),
-                span: base.span,
-                resource: None,
-            },
+            (ExprKind::Peek(slot), Type::Ref(RefKind::Exclusive, Pointee::Value(pointer))) => {
+                Expr {
+                    kind: ExprKind::Peek(*slot),
+                    ty: Type::Ref(RefKind::Shared, Pointee::Value(pointer)),
+                    span: base.span,
+                    resource: None,
+                }
+            }
             (ExprKind::Peek(slot), ty) if ty == array_ty => Expr {
                 kind: ExprKind::Borrow(*slot),
-                ty: Type::Ref(self.types.pointer(array_ty)),
+                ty: Type::Ref(
+                    RefKind::Shared,
+                    Pointee::Value(self.types.pointer(array_ty)),
+                ),
                 span: base.span,
                 resource: None,
             },
@@ -6376,12 +6391,12 @@ impl Checker<'_, '_> {
                 });
             }
             if let ast::PatternKind::Slice(parts) = &pattern.kind
-                && let Type::Ref(pointer) | Type::RefMut(pointer) = ty
+                && let Type::Ref(_, Pointee::Value(pointer)) = ty
                 && let Some((element, capacity)) = c.types.pointees[pointer]
                     .layout()
                     .and_then(|id| c.types.enums[id].dynamic_array)
             {
-                let exclusive = matches!(ty, Type::RefMut(_));
+                let exclusive = matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)));
                 return c.borrowed_dyn_pattern(
                     parts,
                     element,
@@ -6633,10 +6648,8 @@ fn branch_record_label_mismatch(
             | Type::ArenaBox(index)
             | Type::AllocBox(index)
             | Type::AllocVec(index)
-            | Type::Slice(index)
-            | Type::SliceMut(index)
-            | Type::Ref(index)
-            | Type::RefMut(index) => Some(types.pointees[index]),
+            | Type::Ref(_, Pointee::Elements(index))
+            | Type::Ref(_, Pointee::Value(index)) => Some(types.pointees[index]),
             Type::Annotated(index, _) => Some(types.pointees[index]),
             _ => None,
         }

@@ -14,6 +14,7 @@
 
 use super::loops::{self, Term};
 use super::*;
+use crate::executable::Pointee;
 use crate::executable::{SliceOp, Target};
 
 /// The tree path's budget for a versioned loop, here in statements and
@@ -44,7 +45,7 @@ fn candidate(body: &Body, lp: &loops::Loop, all: &[loops::Loop]) -> Option<Candi
         return None;
     };
     if body.locals[index].ty != Type::I64
-        || !matches!(body.locals[view].ty, Type::Slice(_) | Type::SliceMut(_))
+        || !matches!(body.locals[view].ty, Type::Ref(_, Pointee::Elements(_)))
         || loops::assigned(body, &lp.blocks).contains(&view)
     {
         return None;
@@ -118,7 +119,7 @@ fn companions(
         };
         if other != view
             && position == index
-            && matches!(body.locals[other].ty, Type::Slice(_) | Type::SliceMut(_))
+            && matches!(body.locals[other].ty, Type::Ref(_, Pointee::Elements(_)))
             && !assigned.contains(&other)
             && !found.iter().any(|(known, _)| *known == other)
             && found.len() < COMPANIONS

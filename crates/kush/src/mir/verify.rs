@@ -4,6 +4,7 @@
 //! local, and aggregates have their variant's fields.
 
 use super::*;
+use crate::executable::Pointee;
 
 /// The same type, or the same record or enum with other variant refinements.
 fn compatible(a: Type, b: Type) -> bool {
@@ -158,7 +159,9 @@ pub(crate) fn verify(program: &Executable, body: &Body) -> Result<(), String> {
                         operand(*bound).map_err(here)?;
                     }
                     match target_ty {
-                        Type::Slice(_) | Type::SliceMut(_) | Type::Str | Type::StrMut => target_ty,
+                        Type::Ref(_, Pointee::Elements(_)) | Type::Ref(_, Pointee::Text) => {
+                            target_ty
+                        }
                         other => return Err(here(format!("a view stored in a {other:?}"))),
                     }
                 }
@@ -256,7 +259,7 @@ pub(crate) fn verify(program: &Executable, body: &Body) -> Result<(), String> {
                 Rvalue::Ref(source) => {
                     place(*source).map_err(here)?;
                     match target_ty {
-                        Type::Ref(_) | Type::RefMut(_) => target_ty,
+                        Type::Ref(_, Pointee::Value(_)) => target_ty,
                         other => return Err(here(format!("a reference stored in a {other:?}"))),
                     }
                 }

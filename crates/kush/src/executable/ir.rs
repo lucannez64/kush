@@ -4,6 +4,27 @@
 //! Split from `executable.rs` (FND-SPLIT-EXEC).
 use super::*;
 
+/// Whether a reference is shared (`&`) or exclusive (`&mut`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub(crate) enum RefKind {
+    Shared,
+    Exclusive,
+}
+
+/// What a [`Type::Ref`] points to: a sized value (its type at a pointee
+/// index), the unsized elements `[E]` (the element type's pointee index), or
+/// the unsized text `str`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub(crate) enum Pointee {
+    Value(usize),
+    Elements(usize),
+    Text,
+}
+
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -24,27 +45,24 @@ pub(crate) enum Type {
     /// representation as `Bytes`, but the checker never treats arbitrary bytes
     /// as text: construction is restricted to literals and checked conversion.
     String,
-    /// A shared borrowed UTF-8 text view: `&'a str`. The four-word runtime
-    /// representation is the same descriptor as a slice view with a byte stride
-    /// of one, but the static type is distinct: it is never an element slice,
-    /// cannot be made mutable, and always covers a contiguous range of a
-    /// validated `String` at Unicode scalar boundaries.
-    Str,
-    /// An exclusive borrowed UTF-8 text view: `&'a mut str`. Same four-word
-    /// descriptor as `Str`. It is a move-only capability with an exclusive
-    /// loan on its `String` owner; the only writes are the checked
-    /// `Str.make_ascii_*` and `Str.set_scalar` operations, which never change
-    /// the byte length and keep the bytes valid UTF-8.
-    StrMut,
     Stdin,
     Stdout,
     Box(usize),
-    /// Immutable borrowed owner/reference handle, one word.
-    Ref(usize),
-    /// Exclusive borrowed nominal-record reference, one word. It is affine: a
-    /// `&mut` reference is moved rather than copied and cannot be stored in a
-    /// local, returned, or captured by this call-scoped subset.
-    RefMut(usize),
+    /// A reference, `&'a T` or `&'a mut T` (FND-REF-TYPE-CTOR,
+    /// docs/reference-types.md section 2). The pointee says what it borrows
+    /// and so its representation:
+    ///
+    /// - `Value(p)`: the owner or record `pointees[p]`, one word.
+    /// - `Elements(e)`: the unsized `[E]` of elements `pointees[e]`, a slice
+    ///   view `(data pointer, length, stride, byte flag)`. Views never own
+    ///   their storage.
+    /// - `Text`: the unsized `str`, the same four-word descriptor with a byte
+    ///   stride of one. It always covers a contiguous range of a validated
+    ///   `String` at Unicode scalar boundaries; `&mut str` writes only through
+    ///   the length-preserving `Str.make_ascii_*` and `Str.set_scalar`.
+    ///
+    /// An exclusive reference is affine: it is moved, never copied.
+    Ref(RefKind, Pointee),
     /// A transparent wrapper used only inside a container pointee. It carries
     /// the erased lifetime label declared for a reference element, has exactly
     /// the inner type's runtime representation, and never appears as the type
@@ -52,12 +70,6 @@ pub(crate) enum Type {
     Annotated(usize, u32),
     /// Growable owned vector of a pointee element type.
     Vec(usize),
-    /// Immutable borrowed slice view: `(data pointer, length, stride, byte flag)`.
-    /// The pointee is the element type. Slices never own their storage.
-    Slice(usize),
-    /// Exclusive mutable borrowed slice view, same four-word representation.
-    /// Mutable views are move-only capabilities.
-    SliceMut(usize),
     /// A strict, nonempty subset of an enum's variants (bit per tag). Same
     /// runtime layout as `Enum(id)`; it is a subtype of every superset.
     Variants(usize, u64),
@@ -192,38 +204,42 @@ impl Type {
     }
     /// Whether this type is any slice view (shared or exclusive).
     pub(crate) fn is_slice(self) -> bool {
-        matches!(self, Type::Slice(_) | Type::SliceMut(_))
+        matches!(self, Type::Ref(_, Pointee::Elements(_)))
     }
     /// Whether this type is any borrowed view with slice-style provenance:
     /// a shared or exclusive `&[T]` view, or a borrowed UTF-8 `&str`.
     pub(crate) fn is_view(self) -> bool {
         matches!(
             self,
-            Type::Slice(_) | Type::SliceMut(_) | Type::Str | Type::StrMut
+            Type::Ref(_, Pointee::Elements(_)) | Type::Ref(_, Pointee::Text)
         )
     }
     /// Whether this is an exclusive view capability: `&mut [T]` or `&mut str`.
     pub(crate) fn is_mut_slice(self) -> bool {
-        matches!(self, Type::SliceMut(_) | Type::StrMut)
+        matches!(
+            self,
+            Type::Ref(RefKind::Exclusive, Pointee::Elements(_))
+                | Type::Ref(RefKind::Exclusive, Pointee::Text)
+        )
     }
     /// Whether this is a shared or exclusive UTF-8 text view.
     pub(crate) fn is_text(self) -> bool {
-        matches!(self, Type::Str | Type::StrMut)
+        matches!(self, Type::Ref(_, Pointee::Text))
     }
     /// The pointee of a borrowed owner or record reference.
     pub(crate) fn ref_pointee(self) -> Option<usize> {
         match self {
-            Type::Ref(p) | Type::RefMut(p) => Some(p),
+            Type::Ref(_, Pointee::Value(p)) => Some(p),
             _ => None,
         }
     }
     pub(crate) fn is_ref(self) -> bool {
-        matches!(self, Type::Ref(_) | Type::RefMut(_))
+        matches!(self, Type::Ref(_, Pointee::Value(_)))
     }
     /// The element pointee of a slice view.
     pub(crate) fn slice_element(self) -> Option<usize> {
         match self {
-            Type::Slice(p) | Type::SliceMut(p) => Some(p),
+            Type::Ref(_, Pointee::Elements(p)) => Some(p),
             _ => None,
         }
     }

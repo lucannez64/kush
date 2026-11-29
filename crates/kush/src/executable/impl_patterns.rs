@@ -281,7 +281,7 @@ pub(super) fn match_type_pattern(
         }
         if actual == Type::Never
             || actual.is_view()
-            || matches!(actual, Type::Ref(_) | Type::RefMut(_))
+            || matches!(actual, Type::Ref(_, Pointee::Value(_)))
         {
             return Ok(false);
         }

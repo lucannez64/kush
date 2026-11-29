@@ -28,6 +28,7 @@
 use super::loops::{self, Counted, Loop, Term};
 use super::*;
 use crate::executable::{BytesOp, SliceOp, Target, VecOp};
+use crate::executable::{Pointee, RefKind};
 use crate::int::{ArithOp, IntOp};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -273,7 +274,10 @@ impl Analysis<'_> {
                         Kind::Store => {
                             // Only an exclusive view is known not to alias
                             // the loop's other operands.
-                            if !matches!(body.locals[local].ty, Type::SliceMut(_)) {
+                            if !matches!(
+                                body.locals[local].ty,
+                                Type::Ref(RefKind::Exclusive, Pointee::Elements(_))
+                            ) {
                                 return Err("a store through a shared view");
                             }
                             scan.stored.insert(local);
@@ -973,7 +977,7 @@ fn plan(
     // A replay must observe the memory the first attempt observed: nothing
     // the loop reads may be something it wrote.
     let view =
-        |local: &LocalId| matches!(body.locals[*local].ty, Type::Slice(_) | Type::SliceMut(_));
+        |local: &LocalId| matches!(body.locals[*local].ty, Type::Ref(_, Pointee::Elements(_)));
     let checkable = scan.stored.is_empty() || scan.loaded.iter().all(view);
     let assigned = loops::assigned(body, &lp.blocks);
     let mut certificate = Certificate::default();

@@ -292,7 +292,7 @@ impl Checker<'_, '_> {
                 }
                 let reference = Expr {
                     kind: ExprKind::Borrow(slot),
-                    ty: Type::Ref(self.types.pointer(ty)),
+                    ty: Type::Ref(RefKind::Shared, Pointee::Value(self.types.pointer(ty))),
                     span: operand.span,
                     resource: None,
                 };
@@ -547,7 +547,9 @@ impl Checker<'_, '_> {
                 ),
             ));
         };
-        if op == GpuOp::Set && !matches!(buffer.ty, Type::RefMut(_)) {
+        if op == GpuOp::Set
+            && !matches!(buffer.ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)))
+        {
             return Err(Diagnostic::new(
                 buffer.span,
                 "GpuBuf.set requires a read-write buffer '&mut GpuBuf<T>'; a shared '&GpuBuf<T>' is read-only",
@@ -748,10 +750,8 @@ impl Checker<'_, '_> {
             match ty {
                 Type::Box(p)
                 | Type::Vec(p)
-                | Type::Ref(p)
-                | Type::RefMut(p)
-                | Type::Slice(p)
-                | Type::SliceMut(p)
+                | Type::Ref(_, Pointee::Value(p))
+                | Type::Ref(_, Pointee::Elements(p))
                 | Type::Annotated(p, _) => pending.push(self.types.pointees[p]),
                 Type::Enum(id) | Type::Variants(id, _) => {
                     for variant in &self.types.enums[id].variants {

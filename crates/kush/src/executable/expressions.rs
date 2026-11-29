@@ -272,7 +272,7 @@ impl Checker<'_, '_> {
                         // that cannot shorten it, and refined parameters.
                         if let Some(slot) = c.slots.get(&id)
                             && c.parameter_lengths.contains_key(slot)
-                            && matches!(c.locals[*slot].ty, Type::RefMut(_))
+                            && matches!(c.locals[*slot].ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)))
                             && !std::mem::take(&mut c.refined_use_ok)
                             && !c.lending_spans.contains(&(span.start, span.end))
                         {
@@ -573,16 +573,16 @@ impl Checker<'_, '_> {
                                 ),
                             ));
                         };
-                        if *mutable && !matches!(ty, Type::RefMut(_)) {
+                        if *mutable && !matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_))) {
                             return Err(Diagnostic::new(
                                 span,
                                 "cannot reborrow a shared reference as exclusive '&mut *p'; shared storage cannot be upgraded",
                             ));
                         }
                         let reborrow = if *mutable {
-                            Type::RefMut(pointer)
+                            Type::Ref(RefKind::Exclusive, Pointee::Value(pointer))
                         } else {
-                            Type::Ref(pointer)
+                            Type::Ref(RefKind::Shared, Pointee::Value(pointer))
                         };
                         c.locals[slot].pinned = true;
                         let value = Expr {
@@ -637,7 +637,7 @@ impl Checker<'_, '_> {
                     // cleanup outlives every checked reference. Hoist it into
                     // the enclosing statement list, then borrow that binding.
                     let value = c.expr_expected(operand, None)?;
-                    if value.ty == Type::Never || value.ty.is_view() || value.ty == Type::Str {
+                    if value.ty == Type::Never || value.ty.is_view() || value.ty == Type::Ref(RefKind::Shared, Pointee::Text) {
                         return Err(Diagnostic::new(
                             span,
                             "borrow a direct local binding or an addressable field/index place; this temporary value has no stable storage",
@@ -832,12 +832,12 @@ impl Checker<'_, '_> {
                     // A shared or exclusive reference to a DynArray is matched
                     // by borrowed slice patterns; every other borrow is
                     // rejected.
-                    let borrowed_array = matches!(value.ty, Type::Ref(pointer) | Type::RefMut(pointer)
+                    let borrowed_array = matches!(value.ty, Type::Ref(_, Pointee::Value(pointer))
                         if c.types.pointees[pointer]
                             .layout()
                             .is_some_and(|id| c.types.enums[id].dynamic_array.is_some()));
                     if !borrowed_array
-                        && (matches!(value.ty, Type::Never | Type::Ref(_) | Type::RefMut(_))
+                        && (matches!(value.ty, Type::Never | Type::Ref(_, Pointee::Value(_)))
                             || value.ty.is_view())
                     {
                         return Err(Diagnostic::new(

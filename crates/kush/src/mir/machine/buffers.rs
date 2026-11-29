@@ -13,6 +13,7 @@
 //! runtime would give it, and growth that fits it keeps the allocation.
 
 use super::*;
+use crate::executable::Pointee;
 use crate::executable::{BytesOp, DynArrayOp, SliceOp, StrOp, StringOp, VecOp};
 
 /// The evaluator's storage limits: past them a run ends with "budget
@@ -663,7 +664,7 @@ impl Machine<'_, '_> {
                     }
                 } else {
                     match base_ty {
-                        Type::Ref(pointee) | Type::RefMut(pointee) => {
+                        Type::Ref(_, Pointee::Value(pointee)) => {
                             let handle = self.memory.load(values[0], 1)?[0];
                             let length = self.header(handle)?.0;
                             let bytes = matches!(

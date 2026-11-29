@@ -66,7 +66,7 @@ impl Checker<'_, '_> {
     /// matching the existing borrow rules. A value that is already a reference
     /// is passed through unchanged.
     pub(super) fn method_borrow(&mut self, first: Expr) -> Result<Expr> {
-        if matches!(first.ty, Type::Ref(_) | Type::RefMut(_)) {
+        if matches!(first.ty, Type::Ref(_, Pointee::Value(_))) {
             return Ok(first);
         }
         if !matches!(
@@ -95,7 +95,7 @@ impl Checker<'_, '_> {
         let ty = self.locals[slot].ty;
         Ok(Expr {
             kind: ExprKind::Borrow(slot),
-            ty: Type::Ref(self.types.pointer(ty)),
+            ty: Type::Ref(RefKind::Shared, Pointee::Value(self.types.pointer(ty))),
             span: first.span,
             resource: None,
         })
@@ -345,12 +345,17 @@ impl Checker<'_, '_> {
                 resource: None,
             });
         }
-        if name == "read" && matches!(ty, Type::Box(_) | Type::Ref(_)) {
+        if name == "read"
+            && matches!(
+                ty,
+                Type::Box(_) | Type::Ref(RefKind::Shared, Pointee::Value(_))
+            )
+        {
             if explicit.is_some() || !arguments.is_empty() {
                 return Err(Diagnostic::new(span, "Box.read takes no arguments"));
             }
             let first = self.method_borrow(first)?;
-            let Type::Ref(pointer) = first.ty else {
+            let Type::Ref(RefKind::Shared, Pointee::Value(pointer)) = first.ty else {
                 unreachable!()
             };
             let Type::Box(index) = self.types.pointees[pointer] else {
@@ -366,7 +371,7 @@ impl Checker<'_, '_> {
         }
         // Collection and text methods dispatch on the receiver type.
         let pointee = |c: &Self, ty: Type| match ty {
-            Type::Ref(p) | Type::RefMut(p) => Some(c.types.pointees[p]),
+            Type::Ref(_, Pointee::Value(p)) => Some(c.types.pointees[p]),
             other => Some(other),
         };
         let base = pointee(self, ty);
@@ -398,7 +403,11 @@ impl Checker<'_, '_> {
             let first = self.method_borrow(first)?;
             return self.vec_call_with("Bytes.at", first, arguments, expected, span);
         }
-        if matches!(base, Some(Type::Slice(_)) | Some(Type::SliceMut(_))) {
+        if matches!(
+            base,
+            Some(Type::Ref(RefKind::Shared, Pointee::Elements(_)))
+                | Some(Type::Ref(RefKind::Exclusive, Pointee::Elements(_)))
+        ) {
             let method = match name {
                 "len" | "get" | "try_get" | "at" | "set" => name,
                 _ => return Err(unsupported(self)),
@@ -459,7 +468,7 @@ impl Checker<'_, '_> {
                 span,
             );
         }
-        if matches!(base, Some(Type::Str | Type::StrMut)) {
+        if matches!(base, Some(Type::Ref(_, Pointee::Text))) {
             let method = match name {
                 "len"
                 | "scalar_len"
@@ -573,9 +582,9 @@ impl Checker<'_, '_> {
         Ok(Expr {
             kind: ExprKind::Borrow(slot),
             ty: if mutable {
-                Type::RefMut(self.types.pointer(ty))
+                Type::Ref(RefKind::Exclusive, Pointee::Value(self.types.pointer(ty)))
             } else {
-                Type::Ref(self.types.pointer(ty))
+                Type::Ref(RefKind::Shared, Pointee::Value(self.types.pointer(ty)))
             },
             span,
             resource: None,
@@ -748,7 +757,10 @@ impl Checker<'_, '_> {
                 // into a hidden owning local so the reference points at a real
                 // address with checked cleanup.
                 let value = self.expr_expected(expr, None)?;
-                if value.ty.is_view() || value.ty == Type::Str || value.ty == Type::Never {
+                if value.ty.is_view()
+                    || value.ty == Type::Ref(RefKind::Shared, Pointee::Text)
+                    || value.ty == Type::Never
+                {
                     return Err(Diagnostic::new(
                         expr.span,
                         "this value has no addressable storage to borrow",
@@ -796,8 +808,10 @@ impl Checker<'_, '_> {
     pub(super) fn place_mutable(&self, place: &Expr) -> bool {
         match &place.kind {
             ExprKind::Peek(slot) | ExprKind::Local(slot) | ExprKind::Move(slot) => match place.ty {
-                Type::Ref(_) | Type::Slice(_) => false,
-                Type::RefMut(_) | Type::SliceMut(_) => true,
+                Type::Ref(RefKind::Shared, Pointee::Value(_))
+                | Type::Ref(RefKind::Shared, Pointee::Elements(_)) => false,
+                Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                | Type::Ref(RefKind::Exclusive, Pointee::Elements(_)) => true,
                 _ => self.locals[*slot].mutable,
             },
             ExprKind::Project(base, _) => self.place_mutable(base),
@@ -820,7 +834,7 @@ impl Checker<'_, '_> {
             self.facts.make_opaque(root);
         }
         let ty = place.ty;
-        if ty.is_view() || ty == Type::Str || ty.is_ref() {
+        if ty.is_view() || ty == Type::Ref(RefKind::Shared, Pointee::Text) || ty.is_ref() {
             return Err(Diagnostic::new(
                 span,
                 "this place holds a borrowed view or reference; pass it directly, or use '&record.view[..]' for a subview",
@@ -865,9 +879,9 @@ impl Checker<'_, '_> {
         Ok(Expr {
             kind: ExprKind::BorrowPlace(Box::new(place)),
             ty: if mutable {
-                Type::RefMut(pointer)
+                Type::Ref(RefKind::Exclusive, Pointee::Value(pointer))
             } else {
-                Type::Ref(pointer)
+                Type::Ref(RefKind::Shared, Pointee::Value(pointer))
             },
             span,
             resource: None,
@@ -1004,9 +1018,9 @@ impl Checker<'_, '_> {
         Ok(Expr {
             kind: ExprKind::BorrowPlace(Box::new(place)),
             ty: if mutable {
-                Type::RefMut(pointer)
+                Type::Ref(RefKind::Exclusive, Pointee::Value(pointer))
             } else {
-                Type::Ref(pointer)
+                Type::Ref(RefKind::Shared, Pointee::Value(pointer))
             },
             span,
             resource: None,
@@ -1629,7 +1643,12 @@ impl Checker<'_, '_> {
             // it would be passed to an ordinary function: the call reborrows
             // it, and `&mut` serves a `&self` method.
             if receiver.ty.is_ref() {
-                if mutable && !matches!(receiver.ty, Type::RefMut(_)) {
+                if mutable
+                    && !matches!(
+                        receiver.ty,
+                        Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                    )
+                {
                     return Err(Diagnostic::new(
                         receiver_ast.span,
                         "this method takes '&mut self', but the receiver is a shared reference",
@@ -1699,9 +1718,9 @@ impl Checker<'_, '_> {
             }
             let pointee = self.types.pointer(lookup_ty);
             let ty = if mutable {
-                Type::RefMut(pointee)
+                Type::Ref(RefKind::Exclusive, Pointee::Value(pointee))
             } else {
-                Type::Ref(pointee)
+                Type::Ref(RefKind::Shared, Pointee::Value(pointee))
             };
             receiver = Expr {
                 kind: ExprKind::Borrow(slot),
@@ -2563,7 +2582,7 @@ impl Checker<'_, '_> {
                         "cannot call an owning dynamic method through a borrowed trait object; call it on the owning value instead",
                     ));
                 }
-                (ReceiverMode::Mutable, Type::Ref(_)) => {
+                (ReceiverMode::Mutable, Type::Ref(RefKind::Shared, Pointee::Value(_))) => {
                     return Err(Diagnostic::new(
                         span,
                         "cannot call an exclusive dynamic method through a shared '&dyn' reference; bind the object with '&mut' or call on the owning local",
@@ -2603,9 +2622,9 @@ impl Checker<'_, '_> {
                         }
                         let pointee = self.types.pointer(object_ty);
                         let ty = if contract.mode == ReceiverMode::Mutable {
-                            Type::RefMut(pointee)
+                            Type::Ref(RefKind::Exclusive, Pointee::Value(pointee))
                         } else {
-                            Type::Ref(pointee)
+                            Type::Ref(RefKind::Shared, Pointee::Value(pointee))
                         };
                         Expr {
                             kind: ExprKind::Borrow(slot),
@@ -2805,7 +2824,7 @@ impl Checker<'_, '_> {
             // to the owner.
             let (reference_ty, receiver) = if let Some((_, reference_ty)) = borrowed_object {
                 match (reference_ty, receiver_mode) {
-                    (Type::Ref(_), ReceiverMode::Mutable) => {
+                    (Type::Ref(RefKind::Shared, Pointee::Value(_)), ReceiverMode::Mutable) => {
                         return Err(Diagnostic::new(
                             span,
                             "cannot call an exclusive dynamic method through a shared '&dyn' reference; bind the object with '&mut' or call on the owning local",
@@ -2857,9 +2876,9 @@ impl Checker<'_, '_> {
                 }
                 let pointee = self.types.pointer(object_ty);
                 let ty = if receiver_mode == ReceiverMode::Mutable {
-                    Type::RefMut(pointee)
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(pointee))
                 } else {
-                    Type::Ref(pointee)
+                    Type::Ref(RefKind::Shared, Pointee::Value(pointee))
                 };
                 (
                     ty,
@@ -3573,7 +3592,7 @@ impl Checker<'_, '_> {
         let exclusive: Vec<Option<usize>> = arguments
             .iter()
             .map(|argument| match argument.ty {
-                Type::RefMut(_) => root(argument),
+                Type::Ref(RefKind::Exclusive, Pointee::Value(_)) => root(argument),
                 _ => None,
             })
             .collect();

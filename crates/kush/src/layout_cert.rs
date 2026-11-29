@@ -10,6 +10,7 @@
 //! The domain is per instantiated type and never follows an indirection, so it
 //! terminates without a recursion bound beyond [`MAX_DEPTH`] for inline enums.
 
+use crate::executable::Pointee;
 use crate::executable::Type;
 use crate::runtime_types::{Enum, Niche};
 
@@ -126,7 +127,7 @@ pub(crate) fn value_set(ty: Type, enums: &[Enum], depth: usize) -> ValueSet {
         Type::Char => ValueSet::new(vec![(0, 0xD7FF), (0xE000, 0x10FFFF)], 1).unwrap(),
         // Nonzero and pointer aligned (UNBOX-ALIGN-CONTRACT); expansion
         // never follows the pointee.
-        Type::Box(_) | Type::Ref(_) | Type::RefMut(_) => {
+        Type::Box(_) | Type::Ref(_, Pointee::Value(_)) => {
             ValueSet::new(vec![(1, u64::MAX)], crate::native::POINTER_ALIGN).unwrap()
         }
         Type::Enum(id) if depth < MAX_DEPTH => {
@@ -198,7 +199,7 @@ pub(crate) fn choose(layout: &Enum) -> Option<Certificate> {
     };
     if !matches!(
         field,
-        Type::Box(_) | Type::Ref(_) | Type::RefMut(_) | Type::Bool | Type::Char
+        Type::Box(_) | Type::Ref(_, Pointee::Value(_)) | Type::Bool | Type::Char
     ) {
         return None;
     }
@@ -341,8 +342,26 @@ mod tests {
         type Case = (&'static str, fn(Type) -> bool, i64);
         let cases: [Case; 5] = [
             ("Box<i64>", |t| matches!(t, Type::Box(_)), 0),
-            ("&P", |t| matches!(t, Type::Ref(_)), 0),
-            ("&mut P", |t| matches!(t, Type::RefMut(_)), 0),
+            (
+                "&P",
+                |t| {
+                    matches!(
+                        t,
+                        Type::Ref(crate::executable::RefKind::Shared, Pointee::Value(_))
+                    )
+                },
+                0,
+            ),
+            (
+                "&mut P",
+                |t| {
+                    matches!(
+                        t,
+                        Type::Ref(crate::executable::RefKind::Exclusive, Pointee::Value(_))
+                    )
+                },
+                0,
+            ),
             ("Bool", |t| t == Type::Bool, 2),
             ("Char", |t| t == Type::Char, 0x110000),
         ];
@@ -638,7 +657,7 @@ mod census {
                 {
                     counts.tag_niche.push(name)
                 }
-                Type::Bool | Type::Char | Type::Box(_) | Type::Ref(_) | Type::RefMut(_)
+                Type::Bool | Type::Char | Type::Box(_) | Type::Ref(_, Pointee::Value(_))
                     if empties >= 2 =>
                 {
                     counts.multi_empty.push(name)

@@ -2,6 +2,7 @@
 //! executable subset. Instantiations are nominal, memoized, and admitted only
 //! after every payload layout is complete. A record is a single-variant layout
 //! with named fields; a union is a discriminator plus its widest alternative.
+use crate::executable::{Pointee, RefKind};
 use crate::{
     Diagnostic, Span, ast,
     check::LogicalEnvironment,
@@ -875,12 +876,9 @@ impl<'a> Types<'a> {
             || 1 + self.width(element) * length > MAX_WORDS
             || matches!(
                 element,
-                Type::Ref(_)
-                    | Type::RefMut(_)
-                    | Type::Slice(_)
-                    | Type::SliceMut(_)
-                    | Type::Str
-                    | Type::StrMut
+                Type::Ref(_, Pointee::Value(_))
+                    | Type::Ref(_, Pointee::Elements(_))
+                    | Type::Ref(_, Pointee::Text)
             )
             || has_borrow(self, element)
         {
@@ -982,10 +980,8 @@ impl<'a> Types<'a> {
             return false;
         }
         let pointee = |ty: Type| match ty {
-            Type::Ref(p)
-            | Type::RefMut(p)
-            | Type::Slice(p)
-            | Type::SliceMut(p)
+            Type::Ref(_, Pointee::Value(p))
+            | Type::Ref(_, Pointee::Elements(p))
             | Type::Box(p)
             | Type::Vec(p)
             | Type::ArenaBox(p)
@@ -1116,10 +1112,22 @@ impl<'a> Types<'a> {
                 }
                 self.rebuild_union(id, members, span)
             }
-            Type::Ref(p) => Ok(Type::Ref(pointer(self, p)?)),
-            Type::RefMut(p) => Ok(Type::RefMut(pointer(self, p)?)),
-            Type::Slice(p) => Ok(Type::Slice(pointer(self, p)?)),
-            Type::SliceMut(p) => Ok(Type::SliceMut(pointer(self, p)?)),
+            Type::Ref(RefKind::Shared, Pointee::Value(p)) => Ok(Type::Ref(
+                RefKind::Shared,
+                Pointee::Value(pointer(self, p)?),
+            )),
+            Type::Ref(RefKind::Exclusive, Pointee::Value(p)) => Ok(Type::Ref(
+                RefKind::Exclusive,
+                Pointee::Value(pointer(self, p)?),
+            )),
+            Type::Ref(RefKind::Shared, Pointee::Elements(p)) => Ok(Type::Ref(
+                RefKind::Shared,
+                Pointee::Elements(pointer(self, p)?),
+            )),
+            Type::Ref(RefKind::Exclusive, Pointee::Elements(p)) => Ok(Type::Ref(
+                RefKind::Exclusive,
+                Pointee::Elements(pointer(self, p)?),
+            )),
             Type::Box(p) => Ok(Type::Box(pointer(self, p)?)),
             Type::Vec(p) => Ok(Type::Vec(pointer(self, p)?)),
             Type::ArenaBox(p) => Ok(Type::ArenaBox(pointer(self, p)?)),
@@ -1163,12 +1171,9 @@ impl<'a> Types<'a> {
         }
         if matches!(
             element,
-            Type::Ref(_)
-                | Type::RefMut(_)
-                | Type::Slice(_)
-                | Type::SliceMut(_)
-                | Type::Str
-                | Type::StrMut
+            Type::Ref(_, Pointee::Value(_))
+                | Type::Ref(_, Pointee::Elements(_))
+                | Type::Ref(_, Pointee::Text)
                 | Type::Never
         ) || has_borrow(self, element)
         {
@@ -1281,7 +1286,7 @@ impl<'a> Types<'a> {
                     format!("structural record field '{name}' cannot have type Never"),
                 ));
             }
-            if matches!(ty, Type::Ref(_) | Type::RefMut(_)) {
+            if matches!(ty, Type::Ref(_, Pointee::Value(_))) {
                 return Err(Diagnostic::new(
                     span,
                     format!(
@@ -1375,7 +1380,7 @@ impl<'a> Types<'a> {
             return Err(Diagnostic::new(span, "tuples have 2 to 16 elements"));
         }
         for element in &elements {
-            if matches!(element, Type::Ref(_) | Type::RefMut(_) | Type::Never)
+            if matches!(element, Type::Ref(_, Pointee::Value(_)) | Type::Never)
                 || element.is_view()
                 || has_borrow(self, *element)
             {
@@ -2078,12 +2083,22 @@ impl<'a> Types<'a> {
                             .zip(&b.arguments)
                             .all(|(left, right)| go(types, *left, *right, depth + 1, seen))
                 }
-                (Type::Slice(a), Type::Slice(b))
-                | (Type::SliceMut(a), Type::SliceMut(b))
-                | (Type::Ref(a), Type::Ref(b))
-                | (Type::RefMut(a), Type::RefMut(b)) => {
-                    go(types, types.pointees[a], types.pointees[b], depth + 1, seen)
-                }
+                (
+                    Type::Ref(RefKind::Shared, Pointee::Elements(a)),
+                    Type::Ref(RefKind::Shared, Pointee::Elements(b)),
+                )
+                | (
+                    Type::Ref(RefKind::Exclusive, Pointee::Elements(a)),
+                    Type::Ref(RefKind::Exclusive, Pointee::Elements(b)),
+                )
+                | (
+                    Type::Ref(RefKind::Shared, Pointee::Value(a)),
+                    Type::Ref(RefKind::Shared, Pointee::Value(b)),
+                )
+                | (
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(a)),
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(b)),
+                ) => go(types, types.pointees[a], types.pointees[b], depth + 1, seen),
                 (Type::Box(a), Type::Box(b)) | (Type::Vec(a), Type::Vec(b)) => {
                     go(types, types.pointees[a], types.pointees[b], depth + 1, seen)
                 }
@@ -2183,40 +2198,40 @@ impl<'a> Types<'a> {
                 self.instantiate(definition, fresh_arguments, consts, fresh_lifetimes, span)
                     .map(Type::Enum)
             }
-            Type::Ref(pointer) => {
+            Type::Ref(RefKind::Shared, Pointee::Value(pointer)) => {
                 let pointee = self.pointees[pointer];
                 let inner = self.freshen_borrows_with(pointee, binders, map, span)?;
                 Ok(if inner == self.pointees[pointer] {
                     ty
                 } else {
-                    Type::Ref(self.pointer(inner))
+                    Type::Ref(RefKind::Shared, Pointee::Value(self.pointer(inner)))
                 })
             }
-            Type::RefMut(pointer) => {
+            Type::Ref(RefKind::Exclusive, Pointee::Value(pointer)) => {
                 let pointee = self.pointees[pointer];
                 let inner = self.freshen_borrows_with(pointee, binders, map, span)?;
                 Ok(if inner == self.pointees[pointer] {
                     ty
                 } else {
-                    Type::RefMut(self.pointer(inner))
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(self.pointer(inner)))
                 })
             }
-            Type::Slice(pointer) => {
+            Type::Ref(RefKind::Shared, Pointee::Elements(pointer)) => {
                 let pointee = self.pointees[pointer];
                 let inner = self.freshen_borrows_with(pointee, binders, map, span)?;
                 Ok(if inner == self.pointees[pointer] {
                     ty
                 } else {
-                    Type::Slice(self.pointer(inner))
+                    Type::Ref(RefKind::Shared, Pointee::Elements(self.pointer(inner)))
                 })
             }
-            Type::SliceMut(pointer) => {
+            Type::Ref(RefKind::Exclusive, Pointee::Elements(pointer)) => {
                 let pointee = self.pointees[pointer];
                 let inner = self.freshen_borrows_with(pointee, binders, map, span)?;
                 Ok(if inner == self.pointees[pointer] {
                     ty
                 } else {
-                    Type::SliceMut(self.pointer(inner))
+                    Type::Ref(RefKind::Exclusive, Pointee::Elements(self.pointer(inner)))
                 })
             }
             Type::Box(pointer) => {
@@ -2306,7 +2321,7 @@ impl<'a> Types<'a> {
                     _ => Ok(ty),
                 }
             }
-            Type::Str => Ok(ty),
+            Type::Ref(RefKind::Shared, Pointee::Text) => Ok(ty),
             _ => Ok(ty),
         }
     }
@@ -2426,36 +2441,48 @@ impl<'a> Types<'a> {
                     Ok(Type::AllocVec(self.pointer(inner)))
                 }
             }
-            Type::Ref(p) => {
+            Type::Ref(RefKind::Shared, Pointee::Value(p)) => {
                 let inner = self.relabel_lifetimes(self.pointees[p], map, span)?;
                 if inner == self.pointees[p] {
                     Ok(ty)
                 } else {
-                    Ok(Type::Ref(self.pointer(inner)))
+                    Ok(Type::Ref(
+                        RefKind::Shared,
+                        Pointee::Value(self.pointer(inner)),
+                    ))
                 }
             }
-            Type::RefMut(p) => {
+            Type::Ref(RefKind::Exclusive, Pointee::Value(p)) => {
                 let inner = self.relabel_lifetimes(self.pointees[p], map, span)?;
                 if inner == self.pointees[p] {
                     Ok(ty)
                 } else {
-                    Ok(Type::RefMut(self.pointer(inner)))
+                    Ok(Type::Ref(
+                        RefKind::Exclusive,
+                        Pointee::Value(self.pointer(inner)),
+                    ))
                 }
             }
-            Type::Slice(p) => {
+            Type::Ref(RefKind::Shared, Pointee::Elements(p)) => {
                 let inner = self.relabel_lifetimes(self.pointees[p], map, span)?;
                 if inner == self.pointees[p] {
                     Ok(ty)
                 } else {
-                    Ok(Type::Slice(self.pointer(inner)))
+                    Ok(Type::Ref(
+                        RefKind::Shared,
+                        Pointee::Elements(self.pointer(inner)),
+                    ))
                 }
             }
-            Type::SliceMut(p) => {
+            Type::Ref(RefKind::Exclusive, Pointee::Elements(p)) => {
                 let inner = self.relabel_lifetimes(self.pointees[p], map, span)?;
                 if inner == self.pointees[p] {
                     Ok(ty)
                 } else {
-                    Ok(Type::SliceMut(self.pointer(inner)))
+                    Ok(Type::Ref(
+                        RefKind::Exclusive,
+                        Pointee::Elements(self.pointer(inner)),
+                    ))
                 }
             }
             Type::Task(p) | Type::Thread(p) => {
@@ -2520,8 +2547,8 @@ impl<'a> Types<'a> {
             Type::Never => "Never".into(),
             Type::Bytes => "Bytes".into(),
             Type::String => "String".into(),
-            Type::Str => "&str".into(),
-            Type::StrMut => "&mut str".into(),
+            Type::Ref(RefKind::Shared, Pointee::Text) => "&str".into(),
+            Type::Ref(RefKind::Exclusive, Pointee::Text) => "&mut str".into(),
             Type::Stdin => "Stdin".into(),
             Type::Atomic => "Atomic".into(),
             Type::Channel(p) => format!("Channel<{}>", self.name(self.pointees[p])),
@@ -2535,11 +2562,19 @@ impl<'a> Types<'a> {
             Type::AllocBox(p) => format!("AllocBox<{}>", self.name(self.pointees[p])),
             Type::AllocVec(p) => format!("AllocVec<{}>", self.name(self.pointees[p])),
             Type::Vec(p) => format!("Vec<{}>", self.name(self.pointees[p])),
-            Type::Ref(p) => format!("&{}", self.name(self.pointees[p])),
-            Type::RefMut(p) => format!("&mut {}", self.name(self.pointees[p])),
+            Type::Ref(RefKind::Shared, Pointee::Value(p)) => {
+                format!("&{}", self.name(self.pointees[p]))
+            }
+            Type::Ref(RefKind::Exclusive, Pointee::Value(p)) => {
+                format!("&mut {}", self.name(self.pointees[p]))
+            }
             Type::Annotated(p, _) => self.name(self.pointees[p]),
-            Type::Slice(p) => format!("&[{}]", self.name(self.pointees[p])),
-            Type::SliceMut(p) => format!("&mut [{}]", self.name(self.pointees[p])),
+            Type::Ref(RefKind::Shared, Pointee::Elements(p)) => {
+                format!("&[{}]", self.name(self.pointees[p]))
+            }
+            Type::Ref(RefKind::Exclusive, Pointee::Elements(p)) => {
+                format!("&mut [{}]", self.name(self.pointees[p]))
+            }
             Type::Enum(id) => self.layout_name(id),
             Type::Variants(id, mask) => {
                 let names = self.enums[id]
@@ -2852,16 +2887,18 @@ impl<'a> Types<'a> {
         }
         if let ast::TypeKind::Borrow { mutable, inner, .. } = &ty.kind {
             if is_str_type(inner) {
-                return Ok(if *mutable { Type::StrMut } else { Type::Str });
+                return Ok(if *mutable {
+                    Type::Ref(RefKind::Exclusive, Pointee::Text)
+                } else {
+                    Type::Ref(RefKind::Shared, Pointee::Text)
+                });
             }
             if let ast::TypeKind::Slice(element) = &inner.kind {
                 let element = self.lower(element, substitution, depth + 1)?;
                 if matches!(
                     element,
-                    Type::Ref(_)
-                        | Type::RefMut(_)
-                        | Type::Slice(_)
-                        | Type::SliceMut(_)
+                    Type::Ref(_, Pointee::Value(_))
+                        | Type::Ref(_, Pointee::Elements(_))
                         | Type::Never
                 ) || contains_task(self, element)
                     || has_borrow(self, element)
@@ -2872,9 +2909,9 @@ impl<'a> Types<'a> {
                     ));
                 }
                 return Ok(if *mutable {
-                    Type::SliceMut(self.pointer(element))
+                    Type::Ref(RefKind::Exclusive, Pointee::Elements(self.pointer(element)))
                 } else {
-                    Type::Slice(self.pointer(element))
+                    Type::Ref(RefKind::Shared, Pointee::Elements(self.pointer(element)))
                 });
             }
             let inner = self.lower(inner, substitution, depth + 1)?;
@@ -2885,9 +2922,15 @@ impl<'a> Types<'a> {
                     // `&mut Record` too: the ownership pass checks every
                     // written leaf against the record's declared lifetimes,
                     // which stay invariant under `&mut`.
-                    return Ok(Type::RefMut(self.pointer(inner)));
+                    return Ok(Type::Ref(
+                        RefKind::Exclusive,
+                        Pointee::Value(self.pointer(inner)),
+                    ));
                 }
-                return Ok(Type::Ref(self.pointer(inner)));
+                return Ok(Type::Ref(
+                    RefKind::Shared,
+                    Pointee::Value(self.pointer(inner)),
+                ));
             }
             // A borrowed trait object is a reference to the closed-world union
             // or to a fixed dynamic fat object. Dispatch through it is checked
@@ -2895,9 +2938,9 @@ impl<'a> Types<'a> {
             // while a temporary shared receiver still needs copyable members.
             if matches!(inner, Type::Union(_) | Type::DynObj(_)) {
                 return Ok(if *mutable {
-                    Type::RefMut(self.pointer(inner))
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(self.pointer(inner)))
                 } else {
-                    Type::Ref(self.pointer(inner))
+                    Type::Ref(RefKind::Shared, Pointee::Value(self.pointer(inner)))
                 });
             }
             // A checked scalar, array, or enum reference is a real address of
@@ -2921,9 +2964,9 @@ impl<'a> Types<'a> {
                     }
                 }
                 return Ok(if *mutable {
-                    Type::RefMut(self.pointer(inner))
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(self.pointer(inner)))
                 } else {
-                    Type::Ref(self.pointer(inner))
+                    Type::Ref(RefKind::Shared, Pointee::Value(self.pointer(inner)))
                 });
             }
             if *mutable {
@@ -2942,7 +2985,10 @@ impl<'a> Types<'a> {
                         "mutable owner borrows support Box<T>, Arena, ArenaBox<T>, Bytes, String, Vec<T>, GpuBuf<T>, records, scalar/array places, and mutable slice views",
                     ));
                 }
-                return Ok(Type::RefMut(self.pointer(inner)));
+                return Ok(Type::Ref(
+                    RefKind::Exclusive,
+                    Pointee::Value(self.pointer(inner)),
+                ));
             }
             let foreign_resource =
                 matches!(inner, Type::Enum(id) if self.enums[id].foreign.is_some());
@@ -2967,7 +3013,10 @@ impl<'a> Types<'a> {
                     "borrowing supports immutable &Box<T>, &ArenaBox<T>, &Bytes, &String, &Vec<T>, &GpuBuf<T>, &Record, &ForeignResource, scalar/array places, and &[T] slice views",
                 ));
             }
-            return Ok(Type::Ref(self.pointer(inner)));
+            return Ok(Type::Ref(
+                RefKind::Shared,
+                Pointee::Value(self.pointer(inner)),
+            ));
         }
         if let ast::TypeKind::Array(element, length) = &ty.kind
             && let Some((binder, capacity)) = crate::executable::runtime_length_parts(length)
@@ -3186,7 +3235,10 @@ impl<'a> Types<'a> {
                 } else {
                     None
                 };
-                parameter_mutable.push(ty.is_mut_slice() || matches!(ty, Type::RefMut(_)));
+                parameter_mutable.push(
+                    ty.is_mut_slice()
+                        || matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_))),
+                );
                 parameter_lifetimes.push(lifetime);
                 parameter_leaves.push(leaves);
                 grades.push(
@@ -3342,7 +3394,7 @@ impl<'a> Types<'a> {
                         ),
                     ));
                 }
-                if matches!(result, Type::RefMut(_))
+                if matches!(result, Type::Ref(RefKind::Exclusive, Pointee::Value(_)))
                     && !sources.iter().any(|(_, mutable)| **mutable)
                     && !record_sources.iter().any(|leaf| leaf.mutable)
                 {
@@ -3409,7 +3461,9 @@ impl<'a> Types<'a> {
                         ));
                     }
                 }
-            } else if matches!(result, Type::Ref(_)) || has_borrow(self, result) {
+            } else if matches!(result, Type::Ref(RefKind::Shared, Pointee::Value(_)))
+                || has_borrow(self, result)
+            {
                 return Err(Diagnostic::new(
                     ty.span,
                     "function arrow types may return slice views and records with borrowed slice fields, but not borrowed owner references or &str text views",
@@ -3750,8 +3804,11 @@ impl<'a> Types<'a> {
                 }
                 let inner = self.lower(arguments[0], substitution, depth + 1)?;
                 let inner = self.full(inner, ty.span)?;
-                let direct_reference = matches!(inner, Type::Ref(_) | Type::RefMut(_) | Type::Str)
-                    && matches!(arguments[0].kind, ast::TypeKind::Borrow { .. });
+                let direct_reference =
+                    matches!(
+                        inner,
+                        Type::Ref(_, Pointee::Value(_)) | Type::Ref(RefKind::Shared, Pointee::Text)
+                    ) && matches!(arguments[0].kind, ast::TypeKind::Borrow { .. });
                 let task_borrowed_record = matches!(b.name.as_str(), "Task" | "Thread")
                     && (is_borrowed_record(self, inner) || is_child_task_exit(self, inner));
                 if matches!(b.name.as_str(), "Task" | "Thread")
@@ -3767,12 +3824,9 @@ impl<'a> Types<'a> {
                     matches!(b.name.as_str(), "Box" | "Vec") && is_borrowed_record(self, inner);
                 if (matches!(
                     inner,
-                    Type::Ref(_)
-                        | Type::RefMut(_)
-                        | Type::Slice(_)
-                        | Type::SliceMut(_)
-                        | Type::Str
-                        | Type::StrMut
+                    Type::Ref(_, Pointee::Value(_))
+                        | Type::Ref(_, Pointee::Elements(_))
+                        | Type::Ref(_, Pointee::Text)
                 ) || has_borrow(self, inner))
                     && !task_borrowed_record
                     && !direct_reference
@@ -4438,12 +4492,9 @@ impl<'a> Types<'a> {
     }
     fn check_union_member(&self, ty: Type, span: Span) -> Result<()> {
         match ty {
-            Type::Ref(_)
-            | Type::RefMut(_)
-            | Type::Slice(_)
-            | Type::SliceMut(_)
-            | Type::Str
-            | Type::StrMut => Err(Diagnostic::new(
+            Type::Ref(_, Pointee::Value(_))
+            | Type::Ref(_, Pointee::Elements(_))
+            | Type::Ref(_, Pointee::Text) => Err(Diagnostic::new(
                 span,
                 "unions cannot contain borrowed references or slice views (including &str text views); a borrow must not escape its lexical owner through a union",
             )),
@@ -4540,11 +4591,21 @@ impl<'a> Types<'a> {
             // shape must therefore compare equal regardless of the labels their
             // nested containers happen to carry. An exclusive reference may
             // always be used as a shared one, never the reverse.
-            (Type::Ref(a), Type::Ref(b)) | (Type::RefMut(a), Type::RefMut(b)) => {
+            (
+                Type::Ref(RefKind::Shared, Pointee::Value(a)),
+                Type::Ref(RefKind::Shared, Pointee::Value(b)),
+            )
+            | (
+                Type::Ref(RefKind::Exclusive, Pointee::Value(a)),
+                Type::Ref(RefKind::Exclusive, Pointee::Value(b)),
+            ) => {
                 return self.subtype(self.pointees[a], self.pointees[b])
                     && self.subtype(self.pointees[b], self.pointees[a]);
             }
-            (Type::RefMut(a), Type::Ref(b)) => {
+            (
+                Type::Ref(RefKind::Exclusive, Pointee::Value(a)),
+                Type::Ref(RefKind::Shared, Pointee::Value(b)),
+            ) => {
                 return self.subtype(self.pointees[a], self.pointees[b]);
             }
             (Type::Box(a), Type::Box(b))
@@ -4707,12 +4768,18 @@ impl<'a> Types<'a> {
                 }
                 (Type::Annotated(a, _), _) => self.same_representation(self.pointees[a], expected),
                 (_, Type::Annotated(b, _)) => self.same_representation(actual, self.pointees[b]),
-                (Type::Ref(a), Type::Ref(b)) | (Type::RefMut(a), Type::RefMut(b)) => {
-                    self.same_representation(self.pointees[a], self.pointees[b])
-                }
-                (Type::RefMut(a), Type::Ref(b)) => {
-                    self.same_representation(self.pointees[a], self.pointees[b])
-                }
+                (
+                    Type::Ref(RefKind::Shared, Pointee::Value(a)),
+                    Type::Ref(RefKind::Shared, Pointee::Value(b)),
+                )
+                | (
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(a)),
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(b)),
+                ) => self.same_representation(self.pointees[a], self.pointees[b]),
+                (
+                    Type::Ref(RefKind::Exclusive, Pointee::Value(a)),
+                    Type::Ref(RefKind::Shared, Pointee::Value(b)),
+                ) => self.same_representation(self.pointees[a], self.pointees[b]),
                 (Type::Box(a), Type::Box(b))
                 | (Type::ArenaBox(a), Type::ArenaBox(b))
                 | (Type::Vec(a), Type::Vec(b))
@@ -4892,7 +4959,10 @@ impl<'a> Types<'a> {
         inner_ast: &ast::Type,
         substitution: &Subst,
     ) -> Type {
-        if !matches!(inner, Type::Ref(_) | Type::RefMut(_) | Type::Str) {
+        if !matches!(
+            inner,
+            Type::Ref(_, Pointee::Value(_)) | Type::Ref(RefKind::Shared, Pointee::Text)
+        ) {
             return inner;
         }
         let label = match &inner_ast.kind {
@@ -5113,7 +5183,7 @@ impl<'a> Types<'a> {
                         }
                         _ => None,
                     };
-                    if matches!(ty, Type::Ref(_) | Type::RefMut(_)) && direct.is_none() {
+                    if matches!(ty, Type::Ref(_, Pointee::Value(_))) && direct.is_none() {
                         return Err(Diagnostic::new(
                             field.span,
                             "a borrowed reference field must be written directly as '&'a T' or '&'a mut T' with a declared lifetime; aliases and generic substitution do not supply field provenance",
@@ -5129,12 +5199,13 @@ impl<'a> Types<'a> {
                         if ty.is_slice() {
                             borrowed = true;
                             mutable_borrow |= ty.is_mut_slice();
-                        } else if matches!(ty, Type::Ref(_) | Type::RefMut(_)) {
+                        } else if matches!(ty, Type::Ref(_, Pointee::Value(_))) {
                             borrowed = true;
-                            mutable_borrow |= matches!(ty, Type::RefMut(_));
-                        } else if ty == Type::Str {
+                            mutable_borrow |=
+                                matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)));
+                        } else if ty == Type::Ref(RefKind::Shared, Pointee::Text) {
                             borrowed = true;
-                        } else if ty == Type::StrMut {
+                        } else if ty == Type::Ref(RefKind::Exclusive, Pointee::Text) {
                             return Err(Diagnostic::new(
                                 field.span,
                                 "a record cannot store an exclusive '&mut str' text view; pass the view directly to a function, or store a shared '&str'",
@@ -5394,7 +5465,7 @@ impl<'a> Types<'a> {
                     }
                     Ok(1 + largest)
                 }
-                Type::Slice(_) | Type::SliceMut(_) | Type::Str | Type::StrMut => Ok(4),
+                Type::Ref(_, Pointee::Elements(_)) | Type::Ref(_, Pointee::Text) => Ok(4),
                 Type::Fn(_) => Ok(1),
                 Type::Once(_) | Type::Multi(_) | Type::DynObj(_) => Ok(2),
                 _ => Ok(1),
@@ -6589,10 +6660,8 @@ pub(crate) fn runtime_length_binders(types: &Types<'_>, ty: Type) -> BTreeSet<Bi
         }
         match ty {
             Type::Annotated(p, _)
-            | Type::Ref(p)
-            | Type::RefMut(p)
-            | Type::Slice(p)
-            | Type::SliceMut(p)
+            | Type::Ref(_, Pointee::Value(p))
+            | Type::Ref(_, Pointee::Elements(p))
             | Type::Box(p)
             | Type::ArenaBox(p)
             | Type::Vec(p)
@@ -6649,12 +6718,9 @@ pub(crate) fn has_borrow(types: &Types<'_>, ty: Type) -> bool {
             return false;
         }
         match ty {
-            Type::Ref(_)
-            | Type::RefMut(_)
-            | Type::Slice(_)
-            | Type::SliceMut(_)
-            | Type::Str
-            | Type::StrMut => true,
+            Type::Ref(_, Pointee::Value(_))
+            | Type::Ref(_, Pointee::Elements(_))
+            | Type::Ref(_, Pointee::Text) => true,
             Type::Annotated(p, _) => go(types, types.pointees[p], seen),
             Type::Box(p)
             | Type::ArenaBox(p)
@@ -6724,7 +6790,8 @@ pub(crate) fn has_mutable_borrow(types: &Types<'_>, ty: Type) -> bool {
             return false;
         }
         match ty {
-            Type::SliceMut(_) | Type::RefMut(_) => true,
+            Type::Ref(RefKind::Exclusive, Pointee::Elements(_))
+            | Type::Ref(RefKind::Exclusive, Pointee::Value(_)) => true,
             Type::Annotated(p, _) => go(types, types.pointees[p], seen),
             Type::Box(p)
             | Type::ArenaBox(p)
@@ -6825,13 +6892,11 @@ fn collect_borrow_lifetimes(types: &Types<'_>, ty: Type, out: &mut BTreeSet<Stri
             return;
         }
         match ty {
-            Type::Slice(p)
-            | Type::SliceMut(p)
-            | Type::Ref(p)
-            | Type::RefMut(p)
+            Type::Ref(_, Pointee::Elements(p))
+            | Type::Ref(_, Pointee::Value(p))
             | Type::Task(p)
             | Type::Thread(p) => go(types, types.pointees[p], out, seen),
-            Type::Str | Type::StrMut => {}
+            Type::Ref(_, Pointee::Text) => {}
             Type::Annotated(_, label) => {
                 if let Some(name) = types.reference_label_name(label) {
                     out.insert(name);
@@ -6905,7 +6970,7 @@ pub(crate) const CONTAINER_LEAF: usize = usize::MAX;
 /// merges what the callee may write into the caller's owner, exactly like a
 /// direct call.
 pub(crate) fn reference_referent_leaves(types: &Types<'_>, ty: Type) -> Result<Vec<BorrowLeaf>> {
-    let (Type::Ref(pointer) | Type::RefMut(pointer)) = ty else {
+    let Type::Ref(_, Pointee::Value(pointer)) = ty else {
         return Ok(Vec::new());
     };
     let referent = types.pointees[pointer];
@@ -6943,7 +7008,7 @@ pub(crate) fn is_reference_container(types: &Types<'_>, ty: Type) -> bool {
     match ty {
         Type::Box(p) | Type::ArenaBox(p) | Type::Vec(p) | Type::AllocBox(p) | Type::AllocVec(p) => {
             match types.pointees[p] {
-                Type::Annotated(..) | Type::Ref(_) | Type::RefMut(_) => true,
+                Type::Annotated(..) | Type::Ref(_, Pointee::Value(_)) => true,
                 // A container of a borrowed record carries per-field element
                 // provenance exactly like a container of direct references.
                 // The record type itself holds the declared element lifetimes.
@@ -7110,37 +7175,37 @@ pub(crate) fn borrow_leaves(types: &Types<'_>, ty: Type) -> Result<Vec<BorrowLea
                 return Ok(());
             }
             match ty {
-                Type::Slice(_) => out.push(BorrowLeaf {
+                Type::Ref(RefKind::Shared, Pointee::Elements(_)) => out.push(BorrowLeaf {
                     path: path.clone(),
                     lifetime: hint,
                     mutable: false,
                     variance: position,
                 }),
-                Type::SliceMut(_) => out.push(BorrowLeaf {
+                Type::Ref(RefKind::Exclusive, Pointee::Elements(_)) => out.push(BorrowLeaf {
                     path: path.clone(),
                     lifetime: hint,
                     mutable: true,
                     variance: position,
                 }),
-                Type::Str => out.push(BorrowLeaf {
+                Type::Ref(RefKind::Shared, Pointee::Text) => out.push(BorrowLeaf {
                     path: path.clone(),
                     lifetime: hint,
                     mutable: false,
                     variance: position,
                 }),
-                Type::StrMut => out.push(BorrowLeaf {
+                Type::Ref(RefKind::Exclusive, Pointee::Text) => out.push(BorrowLeaf {
                     path: path.clone(),
                     lifetime: hint,
                     mutable: true,
                     variance: position,
                 }),
-                Type::Ref(_) => out.push(BorrowLeaf {
+                Type::Ref(RefKind::Shared, Pointee::Value(_)) => out.push(BorrowLeaf {
                     path: path.clone(),
                     lifetime: hint,
                     mutable: false,
                     variance: position,
                 }),
-                Type::RefMut(_) => out.push(BorrowLeaf {
+                Type::Ref(RefKind::Exclusive, Pointee::Value(_)) => out.push(BorrowLeaf {
                     path: path.clone(),
                     lifetime: hint,
                     mutable: true,
@@ -7149,7 +7214,10 @@ pub(crate) fn borrow_leaves(types: &Types<'_>, ty: Type) -> Result<Vec<BorrowLea
                 Type::Annotated(p, label) => out.push(BorrowLeaf {
                     path: path.clone(),
                     lifetime: types.reference_label_name(label),
-                    mutable: matches!(types.pointees[p], Type::RefMut(_)),
+                    mutable: matches!(
+                        types.pointees[p],
+                        Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                    ),
                     variance: position,
                 }),
                 Type::Box(p) | Type::Vec(p) => go(
@@ -7324,8 +7392,8 @@ pub(crate) fn type_name_in(
         Type::Never => "Never".into(),
         Type::Bytes => "Bytes".into(),
         Type::String => "String".into(),
-        Type::Str => "&str".into(),
-        Type::StrMut => "&mut str".into(),
+        Type::Ref(RefKind::Shared, Pointee::Text) => "&str".into(),
+        Type::Ref(RefKind::Exclusive, Pointee::Text) => "&mut str".into(),
         Type::Stdin => "Stdin".into(),
         Type::Atomic => "Atomic".into(),
         Type::Channel(p) => format!(
@@ -7360,20 +7428,20 @@ pub(crate) fn type_name_in(
             "Vec<{}>",
             type_name_in(pointees[p], pointees, enums, unions, functions)
         ),
-        Type::Ref(p) => format!(
+        Type::Ref(RefKind::Shared, Pointee::Value(p)) => format!(
             "&{}",
             type_name_in(pointees[p], pointees, enums, unions, functions)
         ),
-        Type::RefMut(p) => format!(
+        Type::Ref(RefKind::Exclusive, Pointee::Value(p)) => format!(
             "&mut {}",
             type_name_in(pointees[p], pointees, enums, unions, functions)
         ),
         Type::Annotated(p, _) => type_name_in(pointees[p], pointees, enums, unions, functions),
-        Type::Slice(p) => format!(
+        Type::Ref(RefKind::Shared, Pointee::Elements(p)) => format!(
             "&[{}]",
             type_name_in(pointees[p], pointees, enums, unions, functions)
         ),
-        Type::SliceMut(p) => format!(
+        Type::Ref(RefKind::Exclusive, Pointee::Elements(p)) => format!(
             "&mut [{}]",
             type_name_in(pointees[p], pointees, enums, unions, functions)
         ),
@@ -7436,7 +7504,7 @@ pub(crate) fn width(
         width(pointees, enums, unions, functions, pointees[p])
     } else if matches!(
         ty,
-        Type::Slice(_) | Type::SliceMut(_) | Type::Str | Type::StrMut
+        Type::Ref(_, Pointee::Elements(_)) | Type::Ref(_, Pointee::Text)
     ) {
         // (data pointer, length, stride, byte-elements flag)
         4
@@ -7541,10 +7609,8 @@ pub(crate) fn reject_optional_reference_boundary(
             | Type::ArenaBox(p)
             | Type::AllocBox(p)
             | Type::AllocVec(p)
-            | Type::Ref(p)
-            | Type::RefMut(p)
-            | Type::Slice(p)
-            | Type::SliceMut(p)
+            | Type::Ref(_, Pointee::Value(p))
+            | Type::Ref(_, Pointee::Elements(p))
             | Type::Task(p)
             | Type::Thread(p)
             | Type::Annotated(p, _) => contains(types, types.pointees[p], seen),

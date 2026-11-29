@@ -288,11 +288,9 @@ impl Checker<'_, '_> {
                                     | Type::String
                                     | Type::Stdin
                                     | Type::Stdout
-                                    | Type::Ref(_)
-                                    | Type::RefMut(_)
+                                    | Type::Ref(_, Pointee::Value(_))
                                     | Type::Vec(_)
-                                    | Type::Slice(_)
-                                    | Type::SliceMut(_)
+                                    | Type::Ref(_, Pointee::Elements(_))
                                     | Type::Task(_)
                                     | Type::Thread(_)
                             )

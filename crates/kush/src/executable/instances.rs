@@ -1347,7 +1347,7 @@ impl<'a> Functions<'a> {
                     "a borrowed reference result requires a declared result lifetime, as in '-> &'a Record' or '-> &'a mut Record'",
                 ));
             };
-            let mutable_result = matches!(result, Type::RefMut(_));
+            let mutable_result = matches!(result, Type::Ref(RefKind::Exclusive, Pointee::Value(_)));
             let matching = parameter_lifetimes
                 .iter()
                 .zip(parameters.iter())
@@ -1409,9 +1409,13 @@ impl<'a> Functions<'a> {
                 ));
             }
             if mutable_result
-                && !matching
-                    .iter()
-                    .any(|(_, ty)| matches!(ty, Type::RefMut(_) | Type::SliceMut(_)))
+                && !matching.iter().any(|(_, ty)| {
+                    matches!(
+                        ty,
+                        Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                            | Type::Ref(RefKind::Exclusive, Pointee::Elements(_))
+                    )
+                })
                 && !referent_field_leaf(true)
                 && !parameter_leaf_sets.iter().any(|leaves| {
                     leaves.iter().any(|leaf| {
@@ -1455,24 +1459,25 @@ impl<'a> Functions<'a> {
                     ));
                 };
                 let declared_here = declared_lifetimes.contains(lifetime);
-                let carried =
-                    parameter_lifetimes
-                        .iter()
-                        .zip(parameters.iter())
-                        .zip(&parameter_leaf_sets)
-                        .any(|((parameter, ty), leaves)| {
-                            (parameter
-                                .as_ref()
-                                .is_some_and(|name| outlives(&lifetime_bounds, name, lifetime))
-                                && (!leaf.mutable
-                                    || ty.is_mut_slice()
-                                    || matches!(ty, Type::RefMut(_))))
-                                || leaves.iter().any(|parameter_leaf| {
-                                    parameter_leaf.lifetime.as_ref().is_some_and(|name| {
-                                        outlives(&lifetime_bounds, name, lifetime)
-                                    }) && (!leaf.mutable || parameter_leaf.mutable)
-                                })
-                        });
+                let carried = parameter_lifetimes
+                    .iter()
+                    .zip(parameters.iter())
+                    .zip(&parameter_leaf_sets)
+                    .any(|((parameter, ty), leaves)| {
+                        (parameter
+                            .as_ref()
+                            .is_some_and(|name| outlives(&lifetime_bounds, name, lifetime))
+                            && (!leaf.mutable
+                                || ty.is_mut_slice()
+                                || matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)))))
+                            || leaves.iter().any(|parameter_leaf| {
+                                parameter_leaf
+                                    .lifetime
+                                    .as_ref()
+                                    .is_some_and(|name| outlives(&lifetime_bounds, name, lifetime))
+                                    && (!leaf.mutable || parameter_leaf.mutable)
+                            })
+                    });
                 if !carried {
                     let detail = if declared_here {
                         String::new()

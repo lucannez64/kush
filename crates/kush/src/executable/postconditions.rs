@@ -105,7 +105,7 @@ impl Checker<'_, '_> {
     /// ENSURES-REFS: a shared reference's paths are its referent's.
     pub(super) fn through_shared_ref(&self, ty: Type) -> Type {
         match ty {
-            Type::Ref(pointer) => self.types.pointees[pointer],
+            Type::Ref(RefKind::Shared, Pointee::Value(pointer)) => self.types.pointees[pointer],
             other => other,
         }
     }

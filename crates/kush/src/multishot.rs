@@ -10,6 +10,7 @@
 //! before ownership and the suspension lowering (which adds its own rule: a
 //! token is never live across a `perform`).
 
+use crate::executable::Pointee;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
@@ -41,10 +42,8 @@ fn misplaced(program: &Executable, ty: Type, top: bool, seen: &mut BTreeSet<(Typ
             .any(|member| misplaced(program, *member, false, seen)),
         Type::Box(p)
         | Type::Vec(p)
-        | Type::Ref(p)
-        | Type::RefMut(p)
-        | Type::Slice(p)
-        | Type::SliceMut(p)
+        | Type::Ref(_, Pointee::Value(p))
+        | Type::Ref(_, Pointee::Elements(p))
         | Type::Annotated(p, _)
         | Type::ArenaBox(p)
         | Type::AllocBox(p)

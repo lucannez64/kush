@@ -155,7 +155,10 @@ impl Checker<'_, '_> {
         let slot = self.fresh_local(span, ty)?;
         let reader = Expr {
             kind: ExprKind::Peek(slot),
-            ty: Type::Ref(self.types.pointer(Type::Vec(pointer))),
+            ty: Type::Ref(
+                RefKind::Shared,
+                Pointee::Value(self.types.pointer(Type::Vec(pointer))),
+            ),
             span,
             resource: None,
         };
@@ -210,7 +213,7 @@ impl Checker<'_, '_> {
         let slot = self.fresh_local(span, ty)?;
         let borrow = Expr {
             kind: ExprKind::Borrow(slot),
-            ty: Type::Ref(self.types.pointer(ty)),
+            ty: Type::Ref(RefKind::Shared, Pointee::Value(self.types.pointer(ty))),
             span,
             resource: None,
         };
@@ -393,7 +396,7 @@ impl Checker<'_, '_> {
         if reference && matches!(base.kind, ast::ExprKind::Name(_)) {
             let slot = self.slot(base.span)?;
             let ty = self.locals[slot].ty;
-            if mutable && !matches!(ty, Type::RefMut(_)) {
+            if mutable && !matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_))) {
                 return Err(Diagnostic::new(
                     base.span,
                     "cannot write through a shared reference; it must be an exclusive '&mut'",
@@ -401,9 +404,9 @@ impl Checker<'_, '_> {
             }
             return Ok(match (mutable, ty) {
                 // A shared read through `&mut` reborrows it as shared.
-                (false, Type::RefMut(pointer)) => Expr {
+                (false, Type::Ref(RefKind::Exclusive, Pointee::Value(pointer))) => Expr {
                     kind: ExprKind::Peek(slot),
-                    ty: Type::Ref(pointer),
+                    ty: Type::Ref(RefKind::Shared, Pointee::Value(pointer)),
                     span: base.span,
                     resource: None,
                 },
@@ -543,7 +546,9 @@ impl Checker<'_, '_> {
                 // Inline arrays and exclusive slice views: the element type
                 // comes from the view.
                 let probe = match ty {
-                    Some(Type::SliceMut(pointer)) => Some(self.types.pointees[pointer]),
+                    Some(Type::Ref(RefKind::Exclusive, Pointee::Elements(pointer))) => {
+                        Some(self.types.pointees[pointer])
+                    }
                     Some(ty) => ty
                         .layout()
                         .and_then(|id| self.types.enums[id].array)
@@ -690,7 +695,7 @@ impl Checker<'_, '_> {
                     if (self.owned_type(ty) && !owning_step)
                         || self.linear_type(ty)
                         || (ty.is_view() && ty.is_mut_slice())
-                        || matches!(ty, Type::RefMut(_))
+                        || matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)))
                         || ty.layout().is_some_and(|id| self.types.enums[id].borrowed)
                         || ty
                             .layout()
@@ -792,7 +797,7 @@ impl Checker<'_, '_> {
             match &current.kind {
                 ExprKind::Project(base, offset) => {
                     let record = match base.ty {
-                        Type::Ref(pointer) | Type::RefMut(pointer) => self.types.pointees[pointer],
+                        Type::Ref(_, Pointee::Value(pointer)) => self.types.pointees[pointer],
                         ty => ty,
                     };
                     let Some(index) = self.field_index_at(record, *offset) else {
@@ -811,8 +816,8 @@ impl Checker<'_, '_> {
         let (slot, root_ty) = root;
         if mutable {
             let writable = match root_ty {
-                Type::RefMut(_) => true,
-                Type::Ref(_) => false,
+                Type::Ref(RefKind::Exclusive, Pointee::Value(_)) => true,
+                Type::Ref(RefKind::Shared, Pointee::Value(_)) => false,
                 _ => self.locals[slot].mutable,
             };
             if !writable {
@@ -959,7 +964,7 @@ impl Checker<'_, '_> {
             if self.owned_type(ty)
                 || self.linear_type(ty)
                 || (ty.is_view() && ty.is_mut_slice())
-                || matches!(ty, Type::RefMut(_))
+                || matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)))
                 || ty.layout().is_some_and(|id| self.types.enums[id].borrowed)
                 || ty
                     .layout()
@@ -1004,7 +1009,7 @@ impl Checker<'_, '_> {
                 ),
             ));
         }
-        if matches!(ty, Type::RefMut(_)) && !self.field_place {
+        if matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_))) && !self.field_place {
             return Err(Diagnostic::new(
                 span,
                 format!(

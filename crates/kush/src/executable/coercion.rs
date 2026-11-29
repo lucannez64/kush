@@ -373,11 +373,26 @@ impl Checker<'_, '_> {
                 }
                 Ok(())
             }
-            (Type::Ref(callee_pointee), Type::Ref(actual_pointee))
-            | (Type::RefMut(callee_pointee), Type::RefMut(actual_pointee))
-            | (Type::RefMut(callee_pointee), Type::Ref(actual_pointee))
-            | (Type::Slice(callee_pointee), Type::Slice(actual_pointee))
-            | (Type::SliceMut(callee_pointee), Type::SliceMut(actual_pointee))
+            (
+                Type::Ref(RefKind::Shared, Pointee::Value(callee_pointee)),
+                Type::Ref(RefKind::Shared, Pointee::Value(actual_pointee)),
+            )
+            | (
+                Type::Ref(RefKind::Exclusive, Pointee::Value(callee_pointee)),
+                Type::Ref(RefKind::Exclusive, Pointee::Value(actual_pointee)),
+            )
+            | (
+                Type::Ref(RefKind::Exclusive, Pointee::Value(callee_pointee)),
+                Type::Ref(RefKind::Shared, Pointee::Value(actual_pointee)),
+            )
+            | (
+                Type::Ref(RefKind::Shared, Pointee::Elements(callee_pointee)),
+                Type::Ref(RefKind::Shared, Pointee::Elements(actual_pointee)),
+            )
+            | (
+                Type::Ref(RefKind::Exclusive, Pointee::Elements(callee_pointee)),
+                Type::Ref(RefKind::Exclusive, Pointee::Elements(actual_pointee)),
+            )
             | (Type::Box(callee_pointee), Type::Box(actual_pointee))
             | (Type::Vec(callee_pointee), Type::Vec(actual_pointee)) => {
                 let callee_inner = self.types.pointees[callee_pointee];
@@ -385,11 +400,17 @@ impl Checker<'_, '_> {
                 self.collect_call_lifetime_occurrences(
                     callee_inner,
                     actual_inner,
-                    position.compose(if matches!(callee, Type::RefMut(_) | Type::SliceMut(_)) {
-                        crate::variance::SignSet::INVARIANT
-                    } else {
-                        crate::variance::SignSet::POSITIVE
-                    }),
+                    position.compose(
+                        if matches!(
+                            callee,
+                            Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                                | Type::Ref(RefKind::Exclusive, Pointee::Elements(_))
+                        ) {
+                            crate::variance::SignSet::INVARIANT
+                        } else {
+                            crate::variance::SignSet::POSITIVE
+                        },
+                    ),
                     binders,
                     occurrences,
                     depth + 1,

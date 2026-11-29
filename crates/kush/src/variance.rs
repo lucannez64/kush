@@ -6,6 +6,7 @@
 //! signed positions for the constructors that currently admit borrowed
 //! payloads. It never changes runtime representations: a variance result is
 //! checker-only evidence.
+use crate::executable::{Pointee, RefKind};
 use crate::{
     Diagnostic, Span, ast,
     executable::Type,
@@ -869,10 +870,18 @@ impl WitnessCheck<'_, '_> {
             });
         }
         match (source, target) {
-            (Type::Str, Type::Str) | (Type::StrMut, Type::StrMut) => {
-                self.pair(source_own, target_own, position, path, fields)
-            }
-            (Type::Ref(a), Type::Ref(b)) => {
+            (
+                Type::Ref(RefKind::Shared, Pointee::Text),
+                Type::Ref(RefKind::Shared, Pointee::Text),
+            )
+            | (
+                Type::Ref(RefKind::Exclusive, Pointee::Text),
+                Type::Ref(RefKind::Exclusive, Pointee::Text),
+            ) => self.pair(source_own, target_own, position, path, fields),
+            (
+                Type::Ref(RefKind::Shared, Pointee::Value(a)),
+                Type::Ref(RefKind::Shared, Pointee::Value(b)),
+            ) => {
                 self.pair(source_own, target_own, SignSet::POSITIVE, path, fields)?;
                 self.types(
                     self.types.pointees[a],
@@ -885,7 +894,10 @@ impl WitnessCheck<'_, '_> {
                     depth + 1,
                 )
             }
-            (Type::RefMut(a), Type::RefMut(b)) => {
+            (
+                Type::Ref(RefKind::Exclusive, Pointee::Value(a)),
+                Type::Ref(RefKind::Exclusive, Pointee::Value(b)),
+            ) => {
                 self.pair(source_own, target_own, SignSet::POSITIVE, path, fields)?;
                 self.types(
                     self.types.pointees[a],
@@ -898,7 +910,10 @@ impl WitnessCheck<'_, '_> {
                     depth + 1,
                 )
             }
-            (Type::RefMut(a), Type::Ref(b)) => {
+            (
+                Type::Ref(RefKind::Exclusive, Pointee::Value(a)),
+                Type::Ref(RefKind::Shared, Pointee::Value(b)),
+            ) => {
                 // The explicit checked exclusive-to-shared downgrade keeps its
                 // own rules; the lifetime witness only relates the outer borrow.
                 self.pair(source_own, target_own, SignSet::POSITIVE, path, fields)?;
@@ -913,9 +928,17 @@ impl WitnessCheck<'_, '_> {
                     depth + 1,
                 )
             }
-            (Type::Slice(a), Type::Slice(b)) | (Type::SliceMut(a), Type::SliceMut(b)) => {
+            (
+                Type::Ref(RefKind::Shared, Pointee::Elements(a)),
+                Type::Ref(RefKind::Shared, Pointee::Elements(b)),
+            )
+            | (
+                Type::Ref(RefKind::Exclusive, Pointee::Elements(a)),
+                Type::Ref(RefKind::Exclusive, Pointee::Elements(b)),
+            ) => {
                 self.pair(source_own, target_own, SignSet::POSITIVE, path, fields)?;
-                let inner = if matches!(source, Type::SliceMut(_)) {
+                let inner = if matches!(source, Type::Ref(RefKind::Exclusive, Pointee::Elements(_)))
+                {
                     SignSet::INVARIANT
                 } else {
                     SignSet::POSITIVE

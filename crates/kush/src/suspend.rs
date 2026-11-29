@@ -28,6 +28,7 @@
 //! existing closure drop glue releases it. Every owned value therefore leaves
 //! `F` (or the previous continuation) exactly once through a capture move and
 //! enters the next continuation exactly once through its prologue.
+use crate::executable::{Pointee, RefKind};
 use crate::{
     Diagnostic, Span,
     executable::{
@@ -1318,12 +1319,24 @@ fn check_outer_writes(
             | ExprKind::InitOwner { slot, .. }
             | ExprKind::BorrowInit { slot, .. } => Some(*slot),
             ExprKind::Borrow(slot)
-                if expr.ty.is_mut_slice() || matches!(expr.ty, Type::RefMut(_) | Type::StrMut) =>
+                if expr.ty.is_mut_slice()
+                    || matches!(
+                        expr.ty,
+                        Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                            | Type::Ref(RefKind::Exclusive, Pointee::Text)
+                    ) =>
             {
                 Some(*slot)
             }
-            ExprKind::BorrowPlace(place) if matches!(expr.ty, Type::RefMut(_)) => place_root(place),
-            ExprKind::Slice { base, .. } if expr.ty.is_mut_slice() || expr.ty == Type::StrMut => {
+            ExprKind::BorrowPlace(place)
+                if matches!(expr.ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_))) =>
+            {
+                place_root(place)
+            }
+            ExprKind::Slice { base, .. }
+                if expr.ty.is_mut_slice()
+                    || expr.ty == Type::Ref(RefKind::Exclusive, Pointee::Text) =>
+            {
                 place_root(base)
             }
             _ => None,
@@ -1725,12 +1738,9 @@ impl Host {
     /// containing them).
     fn carries_borrow(&self, ty: Type) -> bool {
         match ty {
-            Type::Slice(_)
-            | Type::SliceMut(_)
-            | Type::Str
-            | Type::StrMut
-            | Type::Ref(_)
-            | Type::RefMut(_)
+            Type::Ref(_, Pointee::Elements(_))
+            | Type::Ref(_, Pointee::Text)
+            | Type::Ref(_, Pointee::Value(_))
             | Type::Fn(_)
             | Type::Once(_)
             | Type::DynObj(_)
@@ -1755,12 +1765,9 @@ fn carries_in(ty: Type, layouts: &[bool], pointees: &[Type], depth: usize) -> bo
         Type::Box(p) | Type::Vec(p) | Type::Annotated(p, _) => {
             carries_in(pointees[p], layouts, pointees, depth + 1)
         }
-        Type::Slice(_)
-        | Type::SliceMut(_)
-        | Type::Str
-        | Type::StrMut
-        | Type::Ref(_)
-        | Type::RefMut(_)
+        Type::Ref(_, Pointee::Elements(_))
+        | Type::Ref(_, Pointee::Text)
+        | Type::Ref(_, Pointee::Value(_))
         | Type::Fn(_)
         | Type::Once(_)
         | Type::DynObj(_)
@@ -1856,7 +1863,8 @@ fn outer_borrow(host: &Host, spec: &Spec, bound: &Slots, captured: &[usize], slo
     if host.by_reference.contains(&slot) || !is_view_local(ty) {
         return false;
     }
-    let exclusive = ty.is_mut_slice() || matches!(ty, Type::RefMut(_));
+    let exclusive =
+        ty.is_mut_slice() || matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_)));
     // A multishot token runs the continuation several times; each run
     // would hold the same exclusive loan.
     if exclusive && spec.multishot {
@@ -4014,10 +4022,8 @@ fn check_task_tokens(program: &Executable) -> Result<()> {
                 | Type::ArenaBox(p)
                 | Type::AllocBox(p)
                 | Type::AllocVec(p)
-                | Type::Ref(p)
-                | Type::RefMut(p)
-                | Type::Slice(p)
-                | Type::SliceMut(p)
+                | Type::Ref(_, Pointee::Value(p))
+                | Type::Ref(_, Pointee::Elements(p))
                 | Type::Annotated(p, _) => pending.push(program.pointees[p]),
                 Type::Enum(id) | Type::Variants(id, _) => {
                     for variant in &program.enums[id].variants {

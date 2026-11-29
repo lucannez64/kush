@@ -1,5 +1,6 @@
 //! Typed staging orchestration. Templates are checked by the normal executable
 //! pipeline; generation runs only after that check, with no host capabilities.
+use crate::executable::Pointee;
 use crate::resolve::{BindingId, BindingKind, Resolution};
 use crate::runtime_types::{effect_excludes, effect_includes, effect_row_term, is_effect_generic};
 use crate::{Diagnostic, Span, ast, executable as ex, program::Program};
@@ -683,7 +684,7 @@ fn check_length_preservation(
         match ty {
             Type::Never => true,
             Type::Vec(element) => ex::is_live_scalar(program.pointees[element]),
-            Type::Ref(pointee) | Type::RefMut(pointee) => {
+            Type::Ref(_, Pointee::Value(pointee)) => {
                 let referent = program.pointees[pointee];
                 ex::is_live_scalar(referent)
                     || matches!(referent, Type::Vec(element)

@@ -554,8 +554,15 @@ impl Checker<'_, '_> {
             }
         });
         let pointer = self.types.pointer(Type::Arena);
-        let arena = self.expr_expected(arena, Some(Type::Ref(pointer)))?;
-        self.expect(arena.ty, Type::Ref(pointer), arena.span)?;
+        let arena = self.expr_expected(
+            arena,
+            Some(Type::Ref(RefKind::Shared, Pointee::Value(pointer))),
+        )?;
+        self.expect(
+            arena.ty,
+            Type::Ref(RefKind::Shared, Pointee::Value(pointer)),
+            arena.span,
+        )?;
         let value = self.expr_expected(value, expected_inner)?;
         if value.ty == Type::Never {
             return Ok(Expr {
@@ -629,8 +636,15 @@ impl Checker<'_, '_> {
             _ => None,
         });
         let pointer = self.types.pointer(Type::Arena);
-        let arena = self.expr_expected(arena, Some(Type::Ref(pointer)))?;
-        self.expect(arena.ty, Type::Ref(pointer), arena.span)?;
+        let arena = self.expr_expected(
+            arena,
+            Some(Type::Ref(RefKind::Shared, Pointee::Value(pointer))),
+        )?;
+        self.expect(
+            arena.ty,
+            Type::Ref(RefKind::Shared, Pointee::Value(pointer)),
+            arena.span,
+        )?;
         let value = self.expr_expected(value, expected_inner)?;
         if value.ty == Type::Never {
             let shape = expected_shape.unwrap_or(ResultShape {
@@ -700,7 +714,7 @@ impl Checker<'_, '_> {
     /// copying an owning payload, exactly as for `Box.read`.
     pub(super) fn arena_box_read(&mut self, value: &ast::Expr, span: Span) -> Result<Expr> {
         let value = self.expr_expected(value, None)?;
-        let Type::Ref(index) = value.ty else {
+        let Type::Ref(RefKind::Shared, Pointee::Value(index)) = value.ty else {
             return Err(Diagnostic::new(
                 span,
                 "ArenaBox.read requires an immutable &ArenaBox<T>",
@@ -973,7 +987,7 @@ impl Checker<'_, '_> {
         }
         let trait_id = self.allocator_protocol_binding()?;
         let pointer = self.types.pointer(state);
-        let receiver = Type::RefMut(pointer);
+        let receiver = Type::Ref(RefKind::Exclusive, Pointee::Value(pointer));
         let alloc = self.allocator_protocol_method(
             trait_id,
             state,
@@ -1036,7 +1050,7 @@ impl Checker<'_, '_> {
         span: Span,
     ) -> Result<Expr> {
         let value = self.expr(value)?;
-        let Type::Ref(pointer) = value.ty else {
+        let Type::Ref(RefKind::Shared, Pointee::Value(pointer)) = value.ty else {
             return Err(Diagnostic::new(
                 span,
                 "AllocatorContext.share requires an immutable &AllocatorContext",
@@ -1227,7 +1241,7 @@ impl Checker<'_, '_> {
     /// Read a copyable payload through `&AllocBox<T>`.
     pub(super) fn alloc_box_read(&mut self, value: &ast::Expr, span: Span) -> Result<Expr> {
         let value = self.expr(value)?;
-        let Type::Ref(index) = value.ty else {
+        let Type::Ref(RefKind::Shared, Pointee::Value(index)) = value.ty else {
             return Err(Diagnostic::new(
                 span,
                 "AllocBox.read requires an immutable &AllocBox<T>",
@@ -1342,17 +1356,18 @@ impl Checker<'_, '_> {
         }
         let array = self.expr(&arguments[0])?;
         let element = match (name, array.ty) {
-            ("AllocVec.len" | "AllocVec.get", Type::Ref(index)) => {
-                match self.types.pointees[index] {
-                    Type::AllocVec(pointer) => self.types.pointees[pointer],
-                    _ => {
-                        return Err(Diagnostic::new(
-                            span,
-                            format!("{name} requires a '&AllocVec<T>' borrow"),
-                        ));
-                    }
+            (
+                "AllocVec.len" | "AllocVec.get",
+                Type::Ref(RefKind::Shared, Pointee::Value(index)),
+            ) => match self.types.pointees[index] {
+                Type::AllocVec(pointer) => self.types.pointees[pointer],
+                _ => {
+                    return Err(Diagnostic::new(
+                        span,
+                        format!("{name} requires a '&AllocVec<T>' borrow"),
+                    ));
                 }
-            }
+            },
             (
                 "AllocVec.clear" | "AllocVec.push" | "AllocVec.try_push" | "AllocVec.pop"
                 | "AllocVec.set",

@@ -11,6 +11,7 @@
 use super::*;
 use crate::executable::Statement as TreeStatement;
 use crate::executable::{Expr, ExprKind, Function, Pattern, Target};
+use crate::executable::{Pointee, RefKind};
 
 pub(crate) fn build(program: &Executable, index: usize) -> Result<Body, String> {
     build_with(program, index, false).map(|(body, _)| body)
@@ -137,7 +138,11 @@ fn plain(program: &Executable, ty: Type) -> bool {
         if scalar(ty)
             || matches!(
                 ty,
-                Type::Bytes | Type::String | Type::Str | Type::StrMut | Type::Stdin | Type::Stdout
+                Type::Bytes
+                    | Type::String
+                    | Type::Ref(_, Pointee::Text)
+                    | Type::Stdin
+                    | Type::Stdout
             )
         {
             return true;
@@ -177,10 +182,10 @@ fn plain(program: &Executable, ty: Type) -> bool {
             Type::Box(pointee)
             | Type::Vec(pointee)
             | Type::Annotated(pointee, _)
-            | Type::Ref(pointee)
-            | Type::RefMut(pointee)
-            | Type::Slice(pointee)
-            | Type::SliceMut(pointee) => go(program, program.pointees[pointee], visiting),
+            | Type::Ref(_, Pointee::Value(pointee))
+            | Type::Ref(_, Pointee::Elements(pointee)) => {
+                go(program, program.pointees[pointee], visiting)
+            }
             _ => ty.layout().is_some_and(|id| {
                 let definition = &program.enums[id];
                 // A runtime-length array's elements are its first variant's
@@ -521,7 +526,12 @@ impl Builder<'_> {
     fn loan_of(&self, destination: LocalId, rvalue: &Rvalue) -> Option<super::Loan> {
         use super::PathStep;
         let ty = self.locals[destination].ty;
-        let borrow = if matches!(ty, Type::RefMut(_) | Type::SliceMut(_) | Type::StrMut) {
+        let borrow = if matches!(
+            ty,
+            Type::Ref(RefKind::Exclusive, Pointee::Value(_))
+                | Type::Ref(RefKind::Exclusive, Pointee::Elements(_))
+                | Type::Ref(RefKind::Exclusive, Pointee::Text)
+        ) {
             super::Borrow::Exclusive
         } else {
             super::Borrow::Shared
@@ -2577,7 +2587,7 @@ impl Builder<'_> {
         // patterns test a copy of the array, and element names bind
         // addresses in it, as on the tree path.
         let borrowed = match scrutinee.ty {
-            Type::Ref(pointee) | Type::RefMut(pointee) => {
+            Type::Ref(_, Pointee::Value(pointee)) => {
                 let reference = self.pointer_local(value, scrutinee.ty, scrutinee.span);
                 Some((reference, self.program.pointees[pointee]))
             }

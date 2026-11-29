@@ -1,6 +1,7 @@
 //! Cranelift AOT code generation for the checked scalar IR. The C shim only
 //! supplies process entry, standard-stream I/O, allocation, byte operations, and abort;
 //! user functions are CLIF.
+use crate::executable::{Pointee, RefKind};
 use crate::float::FloatKind;
 use crate::grades::Grade;
 use crate::int::IntKind;
@@ -2067,12 +2068,12 @@ fn lower(
             let exclusive = matches!(
                 local.ty,
                 Type::Box(_)
-                    | Type::RefMut(_)
+                    | Type::Ref(RefKind::Exclusive, Pointee::Value(_))
                     | Type::Vec(_)
                     | Type::Bytes
                     | Type::String
-                    | Type::SliceMut(_)
-                    | Type::StrMut
+                    | Type::Ref(RefKind::Exclusive, Pointee::Elements(_))
+                    | Type::Ref(RefKind::Exclusive, Pointee::Text)
             );
             for word in 0..program.width(local.ty) {
                 if exclusive && word == 0 {
@@ -2854,7 +2855,7 @@ fn define_exports(module: &mut ObjectModule, program: &Executable, ids: &[FuncId
 
 /// EXPORT-RECORDS: whether `ty` is `&Bytes`.
 fn is_bytes_ref(program: &Executable, ty: Type) -> bool {
-    matches!(ty, Type::Ref(pointer) if program.pointees[pointer] == Type::Bytes)
+    matches!(ty, Type::Ref(RefKind::Shared, Pointee::Value(pointer)) if program.pointees[pointer] == Type::Bytes)
 }
 /// C layout of an exported record of scalars: its leaves in Kush word order
 /// with their byte offsets, and the struct's size and alignment. Nested
@@ -3367,11 +3368,11 @@ fn foreign_abi_signature(
     let mut sig = module.make_signature();
     for ty in &foreign.parameters {
         match ty {
-            Type::Str => {
+            Type::Ref(RefKind::Shared, Pointee::Text) => {
                 sig.params.push(AbiParam::new(I64));
                 sig.params.push(AbiParam::new(I64));
             }
-            Type::Ref(pointer) | Type::RefMut(pointer)
+            Type::Ref(_, Pointee::Value(pointer))
                 if matches!(foreign_pointee_kind(program, *pointer), PointeeKind::Buffer) =>
             {
                 sig.params.push(AbiParam::new(I64));
@@ -5003,14 +5004,14 @@ impl<E: Emit> Generator<'_, E> {
         let mut position = 0usize;
         for ty in &foreign.parameters {
             match ty {
-                Type::Str => {
+                Type::Ref(RefKind::Shared, Pointee::Text) => {
                     // `&str` is a four-word checked view; only the contiguous
                     // byte pointer and byte length reach C.
                     arguments.push(values[position]);
                     arguments.push(values[position + 1]);
                     position += 4;
                 }
-                Type::Ref(pointer) | Type::RefMut(pointer) => {
+                Type::Ref(_, Pointee::Value(pointer)) => {
                     let handle =
                         self.builder
                             .load(I64, ir::MemFlagsData::new(), values[position], 0);
@@ -5022,7 +5023,11 @@ impl<E: Emit> Generator<'_, E> {
                             I64,
                             ir::MemFlagsData::new(),
                             handle,
-                            if matches!(ty, Type::RefMut(_)) { 8 } else { 0 },
+                            if matches!(ty, Type::Ref(RefKind::Exclusive, Pointee::Value(_))) {
+                                8
+                            } else {
+                                0
+                            },
                         );
                         arguments.push(data);
                         arguments.push(length);
@@ -8484,7 +8489,7 @@ impl<E: Emit> Generator<'_, E> {
     /// `&String` or another text view (`values` are its lowered words).
     fn text_view_source(&mut self, base_ty: Type, values: &[Value]) -> (Value, Value) {
         match base_ty {
-            Type::Ref(p) | Type::RefMut(p) => match self.program.pointees[p] {
+            Type::Ref(_, Pointee::Value(p)) => match self.program.pointees[p] {
                 Type::String => {
                     let handle = self
                         .builder
@@ -8495,7 +8500,7 @@ impl<E: Emit> Generator<'_, E> {
                 }
                 _ => unreachable!("checked text view source"),
             },
-            Type::Str | Type::StrMut => (values[0], values[1]),
+            Type::Ref(_, Pointee::Text) => (values[0], values[1]),
             _ => unreachable!("checked text view source"),
         }
     }
@@ -8573,7 +8578,7 @@ impl<E: Emit> Generator<'_, E> {
             )
         } else {
             match base_ty {
-                Type::Ref(p) => match self.program.pointees[p] {
+                Type::Ref(RefKind::Shared, Pointee::Value(p)) => match self.program.pointees[p] {
                     Type::Bytes => {
                         let handle = self
                             .builder
@@ -8597,7 +8602,7 @@ impl<E: Emit> Generator<'_, E> {
                     }
                     _ => unreachable!("checked slice source"),
                 },
-                Type::Slice(_) | Type::SliceMut(_) => (values[0], values[1], values[2], values[3]),
+                Type::Ref(_, Pointee::Elements(_)) => (values[0], values[1], values[2], values[3]),
                 _ => unreachable!("checked slice source"),
             }
         }

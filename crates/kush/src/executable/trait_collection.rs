@@ -342,12 +342,9 @@ pub(super) fn collect_methods<'a>(
         let self_key = types.ty_in(self_ty, &crate::runtime_types::Subst::default())?;
         if matches!(
             self_key,
-            Type::Ref(_)
-                | Type::RefMut(_)
-                | Type::Slice(_)
-                | Type::SliceMut(_)
-                | Type::Str
-                | Type::StrMut
+            Type::Ref(_, Pointee::Value(_))
+                | Type::Ref(_, Pointee::Elements(_))
+                | Type::Ref(_, Pointee::Text)
                 | Type::Task(_)
                 | Type::Thread(_)
                 | Type::Stdin
